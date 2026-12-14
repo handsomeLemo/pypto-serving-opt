@@ -1,0 +1,434 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Literal
+
+import torch
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:  # type-only annotation; no runtime dependency
+    from serving._support.tokenizer import TokenizerAdapter
+
+
+PREFILL_CHUNK_SIZE_CHOICES = (1024, 2048, 4096, 8192)
+
+
+@dataclass(frozen=True)
+class GenerateConfig:
+    """User-facing options that control text generation."""
+
+    max_new_tokens: int = 256
+    min_tokens: int = 0
+    temperature: float = 0.0
+    top_p: float = 1.0
+    top_k: int | None = None
+    seed: int | None = None
+    stop: tuple[str, ...] = ()
+    stream: bool = False
+    ignore_eos: bool = False
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.max_new_tokens, int)
+            or isinstance(self.max_new_tokens, bool)
+            or self.max_new_tokens <= 0
+        ):
+            raise ValueError("max_new_tokens must be a positive integer")
+        if (
+            not isinstance(self.min_tokens, int)
+            or isinstance(self.min_tokens, bool)
+            or self.min_tokens < 0
+        ):
+            raise ValueError("min_tokens must be a non-negative integer")
+        if self.min_tokens > self.max_new_tokens:
+            raise ValueError(f"min_tokens {self.min_tokens} exceeds max_tokens {self.max_new_tokens}")
+
+
+@dataclass(frozen=True)
+class ModelConfig:
+    """Static architecture metadata parsed from model config."""
+
+    model_id: str
+    architecture: str
+    vocab_size: int
+    hidden_size: int
+    intermediate_size: int
+    num_hidden_layers: int
+    num_attention_heads: int
+    num_key_value_heads: int
+    head_dim: int
+    max_position_embeddings: int
+    rms_norm_eps: float
+    rope_theta: float
+    bos_token_id: int | None
+    eos_token_id: int | None
+    pad_token_id: int | None
+    torch_dtype: str
+
+
+@dataclass(frozen=True)
+class KVCacheSpec:
+    """Source-token and physical-storage layout of one cache block."""
+
+    block_size: int
+    page_size_bytes: int
+    compress_ratio: int = 1
+
+    def __post_init__(self) -> None:
+        if self.block_size <= 0:
+            raise ValueError("KV cache block_size must be positive")
+        if self.page_size_bytes <= 0:
+            raise ValueError("KV cache page_size_bytes must be positive")
+        if self.compress_ratio <= 0:
+            raise ValueError("KV cache compress_ratio must be positive")
+        if self.block_size % self.compress_ratio:
+            raise ValueError("KV cache block_size must be divisible by compress_ratio")
+
+    @property
+    def token_capacity(self) -> int:
+        """Return the number of source tokens represented by one block."""
+        return self.block_size
+
+    @property
+    def storage_block_size(self) -> int:
+        """Return the number of physical rows stored for one source-token block."""
+        return self.block_size // self.compress_ratio
+
+
+@dataclass(frozen=True)
+class KVCacheGroupSpec:
+    """Describe one independently allocated model-specific cache family."""
+
+    name: str
+    layer_indices: tuple[int, ...]
+    spec: KVCacheSpec
+    max_blocks_per_seq: int
+    # Fixed kernel layouts may expose a physical pool smaller than the serving
+    # configuration's generic max batch size. In that case this is the source
+    # of truth for scheduler-visible block IDs in one cache partition.
+    num_blocks: int | None = None
+    # Some distributed kernels combine rank-local data parallelism with expert
+    # parallelism. Each rank then owns an independent cache namespace whose
+    # physical block IDs start at zero. ``num_partitions`` describes those
+    # namespaces without flattening them into one conflicting block-ID space.
+    num_partitions: int = 1
+    # Source-token tail needed to resume a rolling cache group. ``None``
+    # denotes a full-history group whose pages are append-only. Physical ring
+    # capacity remains bounded independently by ``max_blocks_per_seq``.
+    sliding_window: int | None = None
+    # EAGLE/MTP cache groups are shifted by one token: the last KV row in a
+    # matched page depends on the first token after that page. Its cache hash
+    # includes that boundary token, and publication waits until it is known.
+    is_eagle_group: bool = False
+    # Some MTP prefills materialize only this many trailing source-token
+    # states, including the final pending row. Earlier rows in a large chunk
+    # must not be published as complete prefix-cache pages.
+    prefill_tail_tokens: int | None = None
+    # Some kernels have request state for fewer sequences than their KV pages
+    # could fit. Limit active owners per partition before assigning pages.
+    max_requests_per_partition: int | None = None
+
+    def __post_init__(self) -> None:
+        if not self.name:
+            raise ValueError("KV cache group name must not be empty")
+        if self.max_blocks_per_seq <= 0:
+            raise ValueError("KV cache max_blocks_per_seq must be positive")
+        if self.num_blocks is not None and self.num_blocks <= 0:
+            raise ValueError("KV cache num_blocks must be positive when specified")
+        if self.num_partitions <= 0:
+            raise ValueError("KV cache num_partitions must be positive")
+        if self.max_requests_per_partition is not None and self.max_requests_per_partition <= 0:
+            raise ValueError("KV cache max_requests_per_partition must be positive")
+        if self.prefill_tail_tokens is not None:
+            if self.prefill_tail_tokens <= 0 or not self.is_eagle_group:
+                raise ValueError("KV cache prefill_tail_tokens requires a positive EAGLE tail extent")
+        if self.sliding_window is not None:
+            if self.sliding_window <= 0:
+                raise ValueError("KV cache sliding_window must be positive")
+            if self.sliding_window % self.spec.token_capacity:
+                raise ValueError(
+                    "KV cache sliding_window must be a multiple of the block token capacity"
+                )
+            if self.sliding_window // self.spec.token_capacity > self.max_blocks_per_seq:
+                raise ValueError(
+                    "KV cache sliding_window requires more blocks than max_blocks_per_seq"
+                )
+
+
+@dataclass(frozen=True)
+class RuntimeConfig:
+    """Runtime limits and device placement for one loaded model."""
+
+    page_size: int = 64
+    max_batch_size: int = 1
+    max_seq_len: int = 4096
+    # Host-side tensor placement.  NPU executors manage device memory through
+    # the DistributedWorker internally — keep this as ``"cpu"``.
+    device: str = "cpu"
+    kv_dtype: str = "bfloat16"
+    weight_dtype: str = "bfloat16"
+    total_kv_pages: int | None = None
+    # Fraction of total NPU HBM the server is allowed to use (weights + activations + KV).
+    npu_memory_utilization: float = 0.90
+    # Max tokens processed per scheduling step (chunked-prefill granularity).
+    max_num_batched_tokens: int = 4096
+    # Optional model/kernel limit for one request's active prefill tokens in a
+    # single dispatch. ``None`` means the model has no stricter per-request
+    # limit than ``max_num_batched_tokens``.
+    max_prefill_tokens_per_request: int | None = None
+    # User-selectable scheduler chunk sizes supported by this model. Empty
+    # means that the shared scheduler imposes no model-specific allowlist.
+    prefill_chunk_size_choices: tuple[int, ...] = ()
+    # Whether speculative decoding can safely consume a prompt produced by
+    # more than one prefill dispatch.
+    supports_chunked_prefill_with_speculation: bool = True
+    # A nonzero window opts into grouped prefix caching with private draft
+    # caches rebuilt from this many freshly prefilled suffix tokens.
+    speculative_prefix_cache_replay_tokens: int = 0
+    # Whether the kernel requires each scheduler step to contain prefill or
+    # decode work, never both.
+    requires_homogeneous_prefill_decode: bool = False
+    # Models with transactional recurrent state may require FIFO synchronous
+    # scheduling, even when their worker supports ordinary serial execution.
+    supports_async_scheduling: bool = True
+    # Compile-time generation limit used by model-specific runners.
+    max_new_tokens: int = 256
+    # Extra cache positions and execution tokens reserved for speculative decode.
+    num_speculative_tokens: int = 0
+    # Model-specific cache families. Empty means the generic single KV pool.
+    kv_cache_groups: tuple[KVCacheGroupSpec, ...] = ()
+    # Simpler ring sizing forwarded per-dispatch through pypto's RunConfig
+    # (CallConfig.runtime_env) on every l3_worker.run/submit — replacing the
+    # process-wide PTO2_RING_* envs, which sized rings for every worker in the
+    # process, not just L3 dispatches. Each field takes a scalar (broadcast to
+    # all scope-depth rings) or a list of exactly 4 ints sizing rings 0..3;
+    # ``None`` leaves the field unset so the pypto runtime's own default
+    # applies.
+    ring_dep_pool: int | list[int] | None = None
+    ring_task_window: int | list[int] | None = None
+    ring_heap: int | list[int] | None = None
+    # Chip scheduler policy, independent of backend and onboard/simulation mode.
+    chip_runtime: Literal["tensormap_and_ringbuffer", "host_build_graph"] = "tensormap_and_ringbuffer"
+
+    def __post_init__(self) -> None:
+        if self.chip_runtime not in ("tensormap_and_ringbuffer", "host_build_graph"):
+            raise ValueError(f"Unsupported chip runtime: {self.chip_runtime}")
+
+
+@dataclass(frozen=True)
+class LayerSpec:
+    """Shape metadata for one transformer layer."""
+
+    layer_idx: int
+    hidden_size: int
+    intermediate_size: int
+    num_attention_heads: int
+    num_key_value_heads: int
+    head_dim: int
+
+
+@dataclass
+class RuntimeModel:
+    """Loaded model tensors plus runtime and architecture metadata."""
+
+    config: ModelConfig
+    runtime: RuntimeConfig
+    embed_tokens: torch.Tensor
+    final_norm_weight: torch.Tensor
+    lm_head: torch.Tensor
+    extra: dict[str, object] = field(default_factory=dict)
+
+
+@dataclass
+class ModelRecord:
+    """Engine registry entry for one initialized model."""
+
+    config: ModelConfig
+    runtime: RuntimeConfig
+    tokenizer: TokenizerAdapter
+    layer_specs: list[LayerSpec]
+    runtime_model: RuntimeModel
+
+
+@dataclass
+class LoadedModel:
+    """Model-loader result before registration with the engine."""
+
+    model_id: str
+    model_dir: str
+    config: ModelConfig
+    tokenizer: TokenizerAdapter
+    layer_specs: list[LayerSpec]
+    runtime_model: RuntimeModel
+
+
+@dataclass
+class SamplingParams:
+    """Internal sampling parameters derived from generation config."""
+
+    temperature: float
+    top_p: float
+    top_k: int | None = None
+    seed: int | None = None
+    forbidden_token_ids: tuple[int, ...] = ()
+
+
+@dataclass
+class SamplingCandidates:
+    """Device-selected sampling candidates for host-side final sampling."""
+
+    values: torch.Tensor
+    token_ids: torch.Tensor
+
+
+@dataclass
+class RequestState:
+    """Mutable per-request state tracked during generation."""
+
+    request_id: str
+    model_id: str
+    prompt: str
+    prompt_token_ids: list[int]
+    generated_token_ids: list[int] = field(default_factory=list)
+    sampling_params: SamplingParams | None = None
+    status: Literal["waiting", "prefill", "decode", "finished", "aborted", "error"] = "waiting"
+    max_new_tokens: int = 0
+    stop_strings: tuple[str, ...] = ()
+    eos_token_id: int | None = None
+    seq_len: int = 0
+    num_prompt_tokens: int = 0
+    kv_allocation: "KvAllocation | None" = None
+    output_text: str = ""
+
+
+@dataclass
+class KvAllocation:
+    """Paged KV-cache allocation assigned to one request."""
+
+    request_id: str
+    model_id: str
+    page_ids: list[int]
+    tokens_capacity: int
+    tokens_used: int = 0
+
+
+@dataclass(frozen=True)
+class StopTokenMask:
+    """Immutable dispatch-time stop constraint for device sampling."""
+
+    stop_token_ids: tuple[int, ...]
+    remaining_tokens: int
+
+
+@dataclass
+class PrefillBatch:
+    """Packed inputs for a batched prompt prefill call."""
+
+    request_ids: list[str]
+    token_ids: torch.Tensor
+    input_embeddings: torch.Tensor | None
+    seq_lens: list[int]
+    chunk_lens: list[int]
+    chunk_offsets: list[int]
+    chunk_starts: list[int]
+    # Stable full prompt lengths. Unlike seq_lens, these do not change between
+    # chunked-prefill steps and let device prepare identify the terminal chunk.
+    prompt_lens: list[int] = field(default_factory=list)
+    # Complete request token history for execution backends that need to mirror
+    # a model-runner input batch. The scheduler remains the owner of this data.
+    request_token_ids: dict[str, list[int]] = field(default_factory=dict)
+    allow_device_greedy_sampling: bool = False
+    allow_device_topk_sampling: bool = False
+    kv_allocations: list[KvAllocation] = field(default_factory=list)
+    block_ids: list[list[int]] = field(default_factory=list)
+    block_ids_by_group: list[dict[str, list[int]]] = field(default_factory=list)
+    cache_partitions: list[int | None] = field(default_factory=list)
+    # Opaque request-local generation constraints, interpreted only by capable runners.
+    constraint_states: dict[str, object] = field(default_factory=dict)
+    stop_token_masks: dict[str, StopTokenMask] = field(default_factory=dict)
+    # Optional serving-owned DSpark stage arguments.  The V4.1 adapter accepts
+    # only already-bound lib composite arguments; it never rebuilds operators.
+    dspark_stages: object | None = None
+
+
+@dataclass
+class PrefillResult:
+    """Outputs from prompt prefill."""
+
+    last_hidden: torch.Tensor | None
+    logits: torch.Tensor
+    sampled_token_ids: torch.Tensor | None = None
+    sampling_candidates: SamplingCandidates | None = None
+    next_hidden_states: torch.Tensor | None = None
+
+
+@dataclass
+class DecodeBatch:
+    """Inputs for one batched decode step."""
+
+    request_ids: list[str]
+    token_ids: torch.Tensor
+    # Host-embedding executors (for example DeepSeek) consume hidden_states.
+    # Device-embedding executors (for example Qwen) gather embeddings from
+    # token_ids inside the decode kernel and leave this as None.
+    hidden_states: torch.Tensor | None
+    seq_lens: torch.Tensor
+    # Complete request token history for an execution backend input mirror.
+    request_token_ids: dict[str, list[int]] = field(default_factory=dict)
+    allow_device_greedy_sampling: bool = False
+    allow_device_topk_sampling: bool = False
+    sampling_params: list[SamplingParams] = field(default_factory=list)
+    kv_allocations: list[KvAllocation] = field(default_factory=list)
+    block_ids: list[list[int]] = field(default_factory=list)
+    block_ids_by_group: list[dict[str, list[int]]] = field(default_factory=list)
+    cache_partitions: list[int | None] = field(default_factory=list)
+    constraint_states: dict[str, object] = field(default_factory=dict)
+    stop_token_masks: dict[str, StopTokenMask] = field(default_factory=dict)
+    # Requests with preinitialized target cache that still require local model
+    # state initialization. Ordinary batches carry no additional request list.
+    initial_request_ids: tuple[str, ...] = ()
+    # Optional MTP context for models (e.g. DeepSeek V4) that decode two real
+    # trailing tokens per step. ``prev_token_ids`` holds the token id at absolute
+    # position ``seq_len-2`` per request (shape ``[B]``) and ``prev_hidden_states``
+    # its embedding (shape ``[B, hidden]``). Left ``None`` for single-token decoders.
+    prev_token_ids: torch.Tensor | None = None
+    prev_hidden_states: torch.Tensor | None = None
+    # Optional serving-owned DSpark stage arguments for one complete target ->
+    # accept -> drafter -> Markov -> commit round.
+    dspark_stages: object | None = None
+
+
+@dataclass
+class DecodeResult:
+    """Outputs from one decode step."""
+
+    hidden_states: torch.Tensor | None
+    # None on an integrated device-sampling path: the host consumes sampled_token_ids and
+    # the logits buffer stays device-resident (never copied back).
+    logits: torch.Tensor | None
+    sampled_token_ids: torch.Tensor | None = None
+    sampling_candidates: SamplingCandidates | None = None
+    next_hidden_states: torch.Tensor | None = None
+    accepted_token_ids: list[list[int]] | None = None
+    # Actual verified drafts per request, before scheduler output truncation.
+    # None disables speculation metrics; zero denotes a target-only fallback.
+    num_draft_tokens: list[int] | None = None
+
+
+@dataclass
+class GenerateResult:
+    """Final text, generated IDs, and stop reason for one request."""
+
+    text: str
+    token_ids: list[int]
+    finish_reason: str

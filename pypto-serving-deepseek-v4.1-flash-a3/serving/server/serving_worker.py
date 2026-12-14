@@ -1,0 +1,1814 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+from __future__ import annotations
+
+import logging
+import multiprocessing as mp
+import os
+import queue
+import sys
+import threading
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal
+
+import torch
+
+from serving._support.config_types import (
+    DecodeBatch,
+    DecodeResult,
+    PrefillBatch,
+    SamplingParams,
+    StopTokenMask,
+)
+from serving.constraints import ConstraintSpec
+from serving.constraints.provider import ConstraintState, XGrammarProvider
+from serving.sampling.capabilities import SamplingCapabilities
+from serving.sampling.stop_rules import blocked_token_ids
+from serving._observability.decode_metrics import DecodeStepRecorder
+from serving.utils.gc_utils import freeze_gc_heap
+from serving.utils.env import configure_runtime_logging
+from serving.server.ipc import (
+    PLACEHOLDER_TOKEN,
+    DecodeRequest,
+    NewRequestData,
+    ControlCommand,
+    ControlResult,
+    PrefillRequest,
+    ProfileCommand,
+    ProfileResult,
+    ShutdownCommand,
+    StepCommand,
+    StepResult,
+    decode_command,
+    encode_control_result,
+    encode_profile_result,
+    encode_result,
+)
+from serving.utils.prefill import pack_prefill_batch
+from serving._support.profile import configure_profiler, get_profiler, profile_span
+
+if TYPE_CHECKING:
+    from serving.engine.async_engine import EngineConfig
+
+logger = logging.getLogger(__name__)
+
+_DECODE_PIPELINE_SLOTS = 2
+_MISSING_REQUEST = object()
+_DEFAULT_SAMPLING_CAPABILITIES = SamplingCapabilities()
+
+
+@dataclass(frozen=True)
+class _PreparedDecodeWork:
+    """Owned decode slot, optionally staged ahead of device execution.
+
+    Mixed commands reserve the slot on receipt but leave ``prepared`` unset
+    until their prefill has finished on the device lane.
+    """
+
+    prepared: object | None
+    buffer_slot: int
+    batch: DecodeBatch | None = None
+    error: str | None = None
+    prefill_request_ids: tuple[str, ...] = ()
+    prefill_prepared: object | None = None
+    prefill_batch: PrefillBatch | None = None
+
+
+@dataclass(frozen=True)
+class _PendingDecodeOutput:
+    """Submitted decode ticket completed and consumed by the output lane."""
+
+    cmd: StepCommand
+    scheduled: tuple[DecodeRequest, ...]
+    pending: object
+    buffer_slot: int
+    batch: DecodeBatch
+    started_ns: int = 0
+
+
+@dataclass(frozen=True)
+class _PendingPrefillOutput:
+    cmd: StepCommand
+    scheduled: tuple[PrefillRequest, ...]
+    pending: object
+    buffer_slot: int
+
+
+@dataclass(frozen=True)
+class _CompletedStepOutput:
+    """Already materialized fallback-path result."""
+
+    result: StepResult
+    buffer_slot: int | None = None
+
+
+@dataclass(frozen=True)
+class _DecodeCommandFailure:
+    """Malformed input forwarded through the ordered device/output lanes."""
+
+    result: StepResult
+
+
+@dataclass(frozen=True)
+class _ProfileBarrier:
+    """FIFO barrier that keeps profiler control ordered with output reclaim."""
+
+    command: ProfileCommand
+    completed: threading.Event
+
+
+@dataclass(frozen=True)
+class _ControlBarrier:
+    """FIFO barrier for owner/cache control relative to device dispatch."""
+
+    command: ControlCommand
+    completed: threading.Event
+
+
+class WorkerProcess:
+    """Dedicated process that owns a single NPU device and executes model inference.
+
+    Architecture (single-card, extensible to multi-card by spawning multiple workers):
+      Main Process  --[input_queue]--> WorkerProcess --[output_queue]--> Main Process
+    """
+
+    _decode_metrics: DecodeStepRecorder | None = None
+
+    def __init__(
+        self,
+        config: EngineConfig,
+        input_queue: mp.Queue,
+        output_queue: mp.Queue,
+        profile_output_queue: mp.Queue | None = None,
+        services_factory=None,
+    ):
+        self.config = config
+        self._sampling_capabilities = config.sampling_capabilities()
+        self.input_queue = input_queue
+        self.output_queue = output_queue
+        self.profile_output_queue = profile_output_queue
+        self._decode_metrics = DecodeStepRecorder.from_env()
+
+        self._services_factory = services_factory
+        self._services = None
+        self._batch_builder = self._make_decode_batch
+        self.executor = None
+        self.sampler = None
+        self.model_record = None
+        self._page_size: int = 64
+        # Request cache: prompt tokens + sampling params registered once per request.
+        # Populated by StepCommand.new_requests; entries removed when the request finishes.
+        self._req_cache: dict[str, NewRequestData] = {}
+        # Latest sampled token per request. Under async scheduling the engine sends
+        # PLACEHOLDER_TOKEN for a decode input it hasn't sampled yet; the worker
+        # substitutes from here. Entries cleared when a request is released.
+        self._last_tokens: dict[str, list[int]] = {}
+        # Complete token history used to mirror the scheduler-owned sequence into
+        # vLLM's persistent input batch. DecodeRequest intentionally carries only
+        # the current token, so the worker extends this mirror with each accepted
+        # result before the next decode step.
+        self._request_token_history: dict[str, list[int]] = {}
+        self._constraint_states: dict[str, ConstraintState] = {}
+        self._accepted_output_lengths: dict[str, int] = {}
+        self._xgrammar_provider: XGrammarProvider | None = None
+
+    def init_device_and_model(self) -> int:
+        from serving._support.config_types import ModelRecord
+        from serving._support.sampler import Sampler
+        from serving._support.model_loader import ModelLoader
+
+        device_ids = self.config.worker_device_ids()
+        device_label = ",".join(str(device_id) for device_id in device_ids)
+        pypto_build_dir = self._configure_pypto_build_dir(device_ids)
+        configure_profiler(
+            self.config.profile_config,
+            process_name=f"serving-worker-{device_label}",
+            initially_active=False,
+        )
+        with profile_span(
+            "WorkerProcess.init_device_and_model",
+            cat="worker",
+            args={
+                "model_id": self.config.model_id,
+                "device_id": self.config.device_id,
+                "device_ids": list(device_ids),
+                "dp_rank": self.config.dp_rank,
+                "pypto_build_dir": str(pypto_build_dir),
+            },
+        ):
+            logger.info(
+                f"Worker initializing: platform={self.config.platform}, "
+                f"devices={list(device_ids)}, dp_rank={self.config.dp_rank}, "
+                f"pypto_build_dir={pypto_build_dir}"
+            )
+
+            self.sampler = Sampler()
+
+            executor_cls = self._resolve_executor_cls()
+            self.executor = executor_cls(
+                platform=self.config.platform,
+                device_ids=device_ids,
+                pypto_build_dir=str(pypto_build_dir) if pypto_build_dir is not None else None,
+                **self.config.executor_kwargs,
+            )
+
+            loaded = ModelLoader().load(
+                model_id=self.config.model_id,
+                model_dir=self.config.model_dir,
+                runtime_config=self.config.runtime_config,
+            )
+
+            self.model_record = ModelRecord(
+                config=loaded.config,
+                runtime=loaded.runtime_model.runtime,
+                tokenizer=loaded.tokenizer,
+                layer_specs=loaded.layer_specs,
+                runtime_model=loaded.runtime_model,
+            )
+
+            self._page_size = loaded.runtime_model.runtime.page_size
+
+            register_model = getattr(self.executor, "register_model", None)
+            if callable(register_model):
+                num_pages = register_model(self.config.model_id, self.model_record)
+            else:
+                raise RuntimeError("Executor has no register_model method")
+
+            if self._services_factory is not None:
+                self._services = self._services_factory(
+                    self.executor.runtime_extensions(), self._req_cache.__getitem__,
+                )
+                self._batch_builder = self._services.wrap_batch(self._make_decode_batch)
+            logger.info("Worker model loaded and ready")
+            return num_pages
+
+    def _resolve_executor_cls(self):
+        # The scheduler-study backend is an external executor implementation.
+        # Keep this hook in the private runtime worktree so the source checkout
+        # remains unchanged. The known model executor names preserve the
+        # existing EngineConfig validation and sampling capability checks.
+        if (
+            self.config.executor_cls in (
+                "PyptoDeepSeekV41A3Executor",
+                "PyptoDeepSeekV41Executor",
+            )
+            and (override := os.environ.get("DSV41_TORCH_EAGER_EXECUTOR"))
+        ):
+            if ":" not in override:
+                raise ValueError("DSV41_TORCH_EAGER_EXECUTOR must use module:attribute syntax")
+            module_name, attribute = override.split(":", 1)
+            module = __import__(module_name, fromlist=[attribute])
+            executor_cls = getattr(module, attribute, None)
+            if executor_cls is None:
+                raise ImportError(f"executor class {override!r} was not found")
+            return executor_cls
+        if self.config.executor_cls == "PyptoDeepSeekV41A3Executor":
+            from serving._a3.executor import DeepSeekV41A3Executor
+
+            return DeepSeekV41A3Executor
+        if self.config.executor_cls == "PyptoDeepSeekV41Executor":
+            from models.deepseek_v41.npu_executor import DeepSeekV41PyptoExecutor
+
+            return DeepSeekV41PyptoExecutor
+        if self.config.executor_cls == "PyptoQwen14BExecutor":
+            from models.qwen.npu_executor import Qwen314BPyptoExecutor
+
+            return Qwen314BPyptoExecutor
+        if self.config.executor_cls == "PyptoDeepSeekV4Executor":
+            from models.deepseek.npu_executor import DeepSeekV4PyptoExecutor
+
+            return DeepSeekV4PyptoExecutor
+        if self.config.executor_cls == "PyptoDeepSeekV4DSparkExecutor":
+            from models.deepseek_dspark.npu_executor import (
+                DeepSeekV4DSparkPyptoExecutor,
+            )
+
+            return DeepSeekV4DSparkPyptoExecutor
+        from serving._support.executor import ModelExecutor
+
+        return ModelExecutor
+
+    def _configure_pypto_build_dir(self, device_ids: tuple[int, ...]) -> Path | None:
+        """Namespace explicitly requested output without disabling JIT reuse by default."""
+        requested = os.environ.get("PYPTO_PROG_BUILD_DIR")
+        if not requested:
+            return None
+        base = Path(requested)
+        device_label = "_".join(str(device_id) for device_id in device_ids)
+        worker_dir = base / f"serving_dp{self.config.dp_rank}_d{device_label}"
+        # PyPTO treats this variable as an explicit output/rebuild request.
+        # Injecting a default would silently bypass both JIT cache levels.
+        os.environ["PYPTO_PROG_BUILD_DIR"] = str(worker_dir)
+        return worker_dir
+
+    def busy_loop(self) -> None:
+        logger.info("Worker entering busy loop")
+        config = getattr(self, "config", None)
+        executor = getattr(self, "executor", None)
+        async_enabled = bool(config is not None and config.resolve_async_scheduling())
+        if async_enabled and executor is not None and executor.supports_async_decode_prepare:
+            self._pipelined_busy_loop()
+        else:
+            self._serial_busy_loop()
+        logger.info("Worker exiting")
+
+    def _serial_busy_loop(self) -> None:
+        """Original one-command-at-a-time worker path."""
+        while True:
+            try:
+                raw: bytes = self.input_queue.get()
+            except Exception:
+                break
+
+            try:
+                cmd = decode_command(raw)
+            except Exception as e:
+                logger.error(f"Worker failed to decode command: {e}", exc_info=True)
+                self.output_queue.put(encode_result(StepResult(new_tokens={}, error=str(e))))
+                continue
+
+            if isinstance(cmd, ShutdownCommand):
+                logger.info("Worker received shutdown command")
+                break
+
+            if isinstance(cmd, ProfileCommand):
+                self._handle_profile_command(cmd)
+                continue
+
+            if isinstance(cmd, ControlCommand):
+                self._handle_control_command(cmd)
+                continue
+
+            self._handle_step_command(cmd)
+
+    def _pipelined_busy_loop(self) -> None:
+        """Run prepare, device dispatch, and host reclaim as three FIFO stages.
+
+        The device lane submits steady fused-MTP work to PyPTO. It hands the
+        asynchronous handle and ping-ponged output ticket to the reclaim lane,
+        then immediately consumes the next prepared command.
+        Prefill and lifecycle-heavy restart commands retain the serial fallback.
+        """
+        work_queue: queue.Queue[
+            tuple[object, _PreparedDecodeWork | None, dict[str, object]]
+        ] = queue.Queue(maxsize=_DECODE_PIPELINE_SLOTS)
+        output_work_queue: queue.Queue[object] = queue.Queue()
+        slot_ownership = [threading.Semaphore(1) for _ in range(_DECODE_PIPELINE_SLOTS)]
+        self._pending_decode_condition = threading.Condition()
+        self._pending_decode_request_counts: dict[str, int] = {}
+        self._pending_prefill_request_counts: dict[str, int] = {}
+        output_thread = threading.Thread(
+            target=self._output_reclaim_loop,
+            args=(output_work_queue, slot_ownership),
+            name="pypto-output",
+        )
+        device_thread = threading.Thread(
+            target=self._device_execution_loop,
+            args=(work_queue, output_work_queue),
+            name="pypto-device",
+        )
+        output_thread.start()
+        device_thread.start()
+        try:
+            while True:
+                try:
+                    raw: bytes = self.input_queue.get()
+                except Exception:
+                    work_queue.put((ShutdownCommand(), None, {}))
+                    break
+                try:
+                    cmd = decode_command(raw)
+                except Exception as exc:
+                    logger.error("Worker failed to decode command: %s", exc, exc_info=True)
+                    work_queue.put(
+                        (
+                            _DecodeCommandFailure(
+                                StepResult(new_tokens={}, error=str(exc))
+                            ),
+                            None,
+                            {},
+                        )
+                    )
+                    continue
+                release_cache_entries: dict[str, object] = {}
+                if isinstance(cmd, StepCommand):
+                    # Snapshot the entries this command intends to release before
+                    # publishing newer registrations. Lifecycle release remains
+                    # on the FIFO device lane; the snapshots prevent it from
+                    # deleting a later registration that reused the same ID.
+                    release_cache_entries = {
+                        request_id: self._req_cache.get(request_id, _MISSING_REQUEST)
+                        for request_id in cmd.finished_request_ids
+                    }
+                    for new_request in cmd.new_requests:
+                        self._req_cache[new_request.request_id] = new_request
+                owned_slot = None
+                if (
+                    isinstance(cmd, StepCommand)
+                    and (cmd.decode_requests or (cmd.prefill_requests and
+                         getattr(self.executor, "supports_async_prefill_reclaim", False)))
+                    and self.executor.supports_device_decode_embedding
+                ):
+                    # Every writer must own its slot, including the decode
+                    # half of a mixed command that stages later on the device
+                    # lane while this thread prepares the following command.
+                    owned_slot = cmd.step_id % _DECODE_PIPELINE_SLOTS
+                    slot_ownership[owned_slot].acquire()
+                try:
+                    prepared = (
+                        self._prepare_step_command(cmd, buffer_slot=owned_slot)
+                        if isinstance(cmd, StepCommand)
+                        else None
+                    )
+                    if prepared is None and owned_slot is not None:
+                        prepared = _PreparedDecodeWork(prepared=None, buffer_slot=owned_slot)
+                except Exception as exc:
+                    logger.error("Worker decode preparation failed: %s", exc, exc_info=True)
+                    prepared = _PreparedDecodeWork(
+                        prepared=None,
+                        buffer_slot=owned_slot if owned_slot is not None else 0,
+                        batch=None,
+                        error=str(exc),
+                    )
+                work_queue.put((cmd, prepared, release_cache_entries))
+                if isinstance(cmd, ShutdownCommand):
+                    break
+        finally:
+            device_thread.join()
+            output_thread.join()
+
+    def _device_execution_loop(
+        self,
+        work_queue: queue.Queue[
+            tuple[object, _PreparedDecodeWork | None, dict[str, object]]
+        ],
+        output_work_queue: queue.Queue[object],
+    ) -> None:
+        """Dispatch FIFO device work without reclaiming host outputs."""
+        while True:
+            cmd, prepared, release_cache_entries = work_queue.get()
+            if isinstance(cmd, ShutdownCommand):
+                output_work_queue.put(cmd)
+                return
+            if isinstance(cmd, _DecodeCommandFailure):
+                output_work_queue.put(_CompletedStepOutput(cmd.result))
+                continue
+            if isinstance(cmd, ProfileCommand):
+                barrier = _ProfileBarrier(command=cmd, completed=threading.Event())
+                output_work_queue.put(barrier)
+                barrier.completed.wait()
+                continue
+            if isinstance(cmd, ControlCommand):
+                barrier = _ControlBarrier(command=cmd, completed=threading.Event())
+                output_work_queue.put(barrier)
+                barrier.completed.wait()
+                continue
+            assert isinstance(cmd, StepCommand)
+            try:
+                self._wait_for_pending_decode_reclaims(cmd.finished_request_ids)
+                accepted_lengths = getattr(self, "_accepted_output_lengths", {})
+                # Both grammar and stop-token masks depend on committed output.
+                self._wait_for_pending_decode_reclaims(
+                    [
+                        request.request_id
+                        for request in cmd.decode_requests
+                        if (cached := self._req_cache.get(request.request_id)) is not None
+                        and (cached.constraint_spec is not None
+                             or self._min_tokens_mask_active(
+                                 cached,
+                                 accepted_lengths.get(request.request_id, 0),
+                             ))
+                    ]
+                )
+                self._wait_for_pending_prefill_reclaims(cmd.finished_request_ids)
+                self._apply_command_lifecycle(cmd, release_cache_entries)
+            except Exception as exc:
+                logger.error("Worker command lifecycle failed: %s", exc, exc_info=True)
+                output_work_queue.put(
+                    _CompletedStepOutput(
+                        StepResult(new_tokens={}, error=str(exc), step_id=cmd.step_id),
+                        buffer_slot=prepared.buffer_slot if prepared is not None else None,
+                    )
+                )
+                continue
+            if cmd.prefill_requests and not self._can_split_prefill_output(cmd, prepared):
+                with self._pending_decode_condition:
+                    prior_requests = tuple(self._pending_prefill_request_counts)
+                self._wait_for_pending_prefill_reclaims(prior_requests)
+            elif cmd.prefill_requests and getattr(
+                self.executor, "prefill_tail_requires_reclaim_before_dispatch", False
+            ):
+                # The device ring capture reads the forward's shared hidden
+                # scratch; the next forward must wait until capture completes.
+                with self._pending_decode_condition:
+                    prior_requests = tuple(self._pending_prefill_request_counts)
+                self._wait_for_pending_prefill_reclaims(
+                    prior_requests
+                )
+            if self._can_split_prefill_output(cmd, prepared):
+                assert prepared is not None and prepared.prefill_batch is not None
+                try:
+                    with profile_span("WorkerProcess.dispatch_prefill", cat="worker",
+                                      args={"step_id": cmd.step_id, "buffer_slot": prepared.buffer_slot}):
+                        pending = self.executor.dispatch_prepared_prefill(
+                            self.model_record.runtime_model, prepared.prefill_batch,
+                            prepared.prefill_prepared,
+                        )
+                    self._track_pending_prefill_requests(cmd.prefill_requests)
+                    output_work_queue.put(_PendingPrefillOutput(
+                        cmd=cmd, scheduled=tuple(cmd.prefill_requests),
+                        pending=pending, buffer_slot=prepared.buffer_slot,
+                    ))
+                except Exception as exc:
+                    logger.error("Worker prefill dispatch failed: %s", exc, exc_info=True)
+                    output_work_queue.put(_CompletedStepOutput(
+                        StepResult(new_tokens={}, error=str(exc), step_id=cmd.step_id),
+                        buffer_slot=prepared.buffer_slot,
+                    ))
+                continue
+            if self._can_split_decode_output(cmd, prepared):
+                assert prepared is not None and prepared.batch is not None
+                try:
+                    with profile_span(
+                        "WorkerProcess.dispatch_decode",
+                        cat="worker",
+                        args={"step_id": cmd.step_id, "buffer_slot": prepared.buffer_slot},
+                    ):
+                        dispatch_batch = self._late_bind_prepared_decode_batch(
+                            prepared,
+                            tuple(cmd.decode_requests),
+                        )
+                        started_ns = self._decode_metrics.start() if self._decode_metrics else 0
+                        pending = self.executor.dispatch_prepared_decode(
+                            self.model_record.runtime_model,
+                            dispatch_batch,
+                            prepared.prepared,
+                        )
+                    self._track_pending_decode_requests(cmd.decode_requests)
+                    output_work_queue.put(
+                        _PendingDecodeOutput(
+                            cmd=cmd,
+                            scheduled=tuple(cmd.decode_requests),
+                            pending=pending,
+                            buffer_slot=prepared.buffer_slot,
+                            batch=dispatch_batch,
+                            started_ns=started_ns,
+                        )
+                    )
+                except Exception as exc:
+                    logger.error("Worker decode dispatch failed: %s", exc, exc_info=True)
+                    output_work_queue.put(
+                        _CompletedStepOutput(
+                            StepResult(new_tokens={}, error=str(exc), step_id=cmd.step_id),
+                            buffer_slot=prepared.buffer_slot,
+                        )
+                    )
+                continue
+            try:
+                result = self._execute_step(cmd, prepared_decode=prepared)
+            except Exception as exc:
+                logger.error("Worker step failed: %s", exc, exc_info=True)
+                result = StepResult(new_tokens={}, error=str(exc), step_id=cmd.step_id)
+            output_work_queue.put(
+                _CompletedStepOutput(
+                    result,
+                    buffer_slot=prepared.buffer_slot if prepared is not None else None,
+                )
+            )
+
+    def _output_reclaim_loop(
+        self,
+        output_work_queue: queue.Queue[object],
+        slot_ownership: list[threading.Semaphore],
+    ) -> None:
+        """Reclaim completed outputs and publish StepResults in dispatch order."""
+        while True:
+            work = output_work_queue.get()
+            if isinstance(work, ShutdownCommand):
+                return
+            if isinstance(work, _ProfileBarrier):
+                try:
+                    self._handle_profile_command(work.command)
+                finally:
+                    work.completed.set()
+                continue
+            if isinstance(work, _ControlBarrier):
+                try:
+                    self._handle_control_command(work.command)
+                finally:
+                    work.completed.set()
+                continue
+            if isinstance(work, _CompletedStepOutput):
+                result = work.result
+                buffer_slot = work.buffer_slot
+            elif isinstance(work, _PendingDecodeOutput):
+                try:
+                    result = self._reclaim_pending_decode(work)
+                finally:
+                    self._finish_pending_decode_reclaims(work.scheduled)
+                buffer_slot = work.buffer_slot
+            elif isinstance(work, _PendingPrefillOutput):
+                try:
+                    result = self._reclaim_pending_prefill(work)
+                finally:
+                    self._finish_pending_prefill_reclaims(work.scheduled)
+                buffer_slot = work.buffer_slot
+            else:
+                raise TypeError(f"unexpected output work item: {type(work).__name__}")
+            if buffer_slot is not None:
+                slot_ownership[buffer_slot].release()
+            self.output_queue.put(encode_result(result))
+
+    def _track_pending_decode_requests(self, requests: list[DecodeRequest]) -> None:
+        """Retain request lifecycle state until this decode is reclaimed."""
+        request_ids = {request.request_id for request in requests}
+        with self._pending_decode_condition:
+            for request_id in request_ids:
+                self._pending_decode_request_counts[request_id] = (
+                    self._pending_decode_request_counts.get(request_id, 0) + 1
+                )
+
+    def _finish_pending_decode_reclaims(
+        self, requests: tuple[DecodeRequest, ...]
+    ) -> None:
+        """Drop one pending reference per request and wake lifecycle release."""
+        request_ids = {request.request_id for request in requests}
+        with self._pending_decode_condition:
+            for request_id in request_ids:
+                count = self._pending_decode_request_counts.get(request_id, 0)
+                if count <= 1:
+                    self._pending_decode_request_counts.pop(request_id, None)
+                else:
+                    self._pending_decode_request_counts[request_id] = count - 1
+            self._pending_decode_condition.notify_all()
+
+    def _wait_for_pending_decode_reclaims(self, request_ids: list[str]) -> None:
+        """Wait before releasing state still referenced by a pending decode."""
+        if not request_ids:
+            return
+        finished = set(request_ids)
+        with self._pending_decode_condition:
+            self._pending_decode_condition.wait_for(
+                lambda: not any(
+                    request_id in self._pending_decode_request_counts
+                    for request_id in finished
+                )
+            )
+
+    def _track_pending_prefill_requests(self, requests: list[PrefillRequest]) -> None:
+        with self._pending_decode_condition:
+            for request_id in {request.request_id for request in requests}:
+                self._pending_prefill_request_counts[request_id] = (
+                    self._pending_prefill_request_counts.get(request_id, 0) + 1
+                )
+
+    def _finish_pending_prefill_reclaims(self, requests: tuple[PrefillRequest, ...]) -> None:
+        with self._pending_decode_condition:
+            for request_id in {request.request_id for request in requests}:
+                count = self._pending_prefill_request_counts[request_id]
+                if count == 1:
+                    del self._pending_prefill_request_counts[request_id]
+                else:
+                    self._pending_prefill_request_counts[request_id] = count - 1
+            self._pending_decode_condition.notify_all()
+
+    def _wait_for_pending_prefill_reclaims(self, request_ids: list[str] | tuple[str, ...]) -> None:
+        if not request_ids:
+            return
+        with self._pending_decode_condition:
+            self._pending_decode_condition.wait_for(
+                lambda: not any(request_id in self._pending_prefill_request_counts
+                                for request_id in request_ids)
+            )
+
+    def _can_split_prefill_output(self, cmd: StepCommand, prepared: _PreparedDecodeWork | None) -> bool:
+        return bool(
+            prepared is not None and prepared.error is None
+            and prepared.prefill_prepared is not None and prepared.prefill_batch is not None
+            and cmd.prefill_requests and not cmd.decode_requests
+            and bool(getattr(self.executor, "supports_async_prefill_reclaim", False))
+        )
+
+    def _reclaim_pending_prefill(self, work: _PendingPrefillOutput) -> StepResult:
+        try:
+            with profile_span("WorkerProcess.reclaim_prefill", cat="worker",
+                              args={"step_id": work.cmd.step_id}):
+                self.executor.reclaim_prepared_prefill(work.pending)
+            return StepResult(new_tokens={}, step_id=work.cmd.step_id)
+        except Exception as exc:
+            logger.error("Worker prefill reclaim failed: %s", exc, exc_info=True)
+            return StepResult(new_tokens={}, error=str(exc), step_id=work.cmd.step_id)
+
+    def _can_split_decode_output(
+        self,
+        cmd: StepCommand,
+        prepared: _PreparedDecodeWork | None,
+    ) -> bool:
+        """Return whether a command is safe for independent host reclaim."""
+        return bool(
+            prepared is not None
+            and prepared.error is None
+            and prepared.prepared is not None
+            and prepared.batch is not None
+            and cmd.decode_requests
+            and not cmd.prefill_requests
+            and not cmd.new_requests
+            and bool(getattr(self.executor, "supports_async_decode_reclaim", False))
+        )
+
+    def _reclaim_pending_decode(self, work: _PendingDecodeOutput) -> StepResult:
+        """Materialize tokens and lifecycle updates off the device lane."""
+        try:
+            with profile_span(
+                "WorkerProcess.reclaim_decode",
+                cat="worker",
+                args={"step_id": work.cmd.step_id},
+            ):
+                decode_result = self.executor.reclaim_prepared_decode(work.pending)
+                new_tokens: dict[str, list[int]] = {}
+                num_draft_tokens = self._consume_decode_result(
+                    work.scheduled, decode_result, new_tokens, batch=work.batch
+                )
+                for req_id, tokens in new_tokens.items():
+                    if tokens:
+                        self._record_last_tokens(req_id, tokens)
+            if self._decode_metrics:
+                self._decode_metrics.record(
+                    step_id=work.cmd.step_id, started_ns=work.started_ns,
+                    request_ids=[r.request_id for r in work.scheduled], new_tokens=new_tokens,
+                    num_draft_tokens=num_draft_tokens, mode="async",
+                )
+            return StepResult(
+                new_tokens=new_tokens, step_id=work.cmd.step_id, num_draft_tokens=num_draft_tokens
+            )
+        except Exception as exc:
+            logger.error("Worker decode reclaim failed: %s", exc, exc_info=True)
+            return StepResult(new_tokens={}, error=str(exc), step_id=work.cmd.step_id)
+
+    def _late_bind_prepared_decode_batch(
+        self,
+        prepared: _PreparedDecodeWork,
+        scheduled: tuple[DecodeRequest, ...],
+    ) -> DecodeBatch:
+        """Bind live constraints and patch a token only when the executor needs it.
+
+        DeepSeek fused MTP finalizes persistent state during prefill, so both
+        cold and steady descriptors return the early-prepared batch unchanged.
+        """
+        assert prepared.batch is not None
+        batch = prepared.batch
+        # Early prepare may precede registration on the command lane. Bind the
+        # live policy states only after the command has registered the request.
+        constraints = {}
+        stop_masks = {}
+        for request in scheduled:
+            cached = self._req_cache[request.request_id]
+            if cached.constraint_spec is not None:
+                state = self._constraint_states.get(request.request_id)
+                if state is None:
+                    raise RuntimeError(f"constraint state is not registered for {request.request_id!r}")
+                constraints[request.request_id] = state
+            if mask := self._stop_token_mask(request.request_id):
+                stop_masks[request.request_id] = mask
+        if constraints or stop_masks or batch.constraint_states or batch.stop_token_masks:
+            batch = replace(batch, constraint_states=constraints, stop_token_masks=stop_masks)
+        if not self.executor.prepared_decode_requires_token(prepared.prepared):
+            return batch
+        tokens = [self._resolve_decode_token(request) for request in scheduled]
+        token_ids = torch.tensor(
+            tokens,
+            dtype=torch.long,
+            device=self.model_record.runtime_model.runtime.device,
+        ).unsqueeze(1)
+        return replace(batch, token_ids=token_ids)
+
+    def _handle_profile_command(self, cmd: ProfileCommand) -> None:
+        """Apply a profile command and acknowledge it after the file is flushed."""
+        profiler = get_profiler(initially_active=False)
+        error = None
+        transfer_profile = self._services.set_profile_active if self._services is not None else None
+        try:
+            if cmd.active:
+                profiler.start()
+                if callable(transfer_profile):
+                    transfer_profile(True)
+            else:
+                try:
+                    if callable(transfer_profile):
+                        transfer_profile(False)
+                finally:
+                    profiler.stop()
+            if profiler.active != cmd.active:
+                error = "SA profiling is not configured in the worker process"
+        except Exception as exc:
+            if cmd.active:
+                profiler.stop()
+            error = str(exc)
+            logger.error("Worker profile command failed: %s", exc, exc_info=True)
+
+        if self.profile_output_queue is not None:
+            self.profile_output_queue.put(
+                encode_profile_result(ProfileResult(active=profiler.active, error=error, command_id=cmd.command_id))
+            )
+
+    def _handle_control_command(self, cmd: ControlCommand) -> None:
+        """Run a worker-owned PD operation after all older device work settles."""
+        error = None
+        payload = b""
+        try:
+            if self._services is None:
+                raise RuntimeError("worker extension control is not configured")
+            payload = self._services.handle_command(cmd.operation, cmd.payload)
+            if not isinstance(payload, bytes):
+                raise TypeError("worker control handler must return bytes")
+        except Exception as exc:
+            error = str(exc)
+            logger.error("Worker control failed: %s", exc, exc_info=True)
+        if self.profile_output_queue is not None:
+            self.profile_output_queue.put(
+                encode_control_result(
+                    ControlResult(
+                        command_id=cmd.command_id,
+                        payload=payload,
+                        error=error,
+                    )
+                )
+            )
+
+    def _handle_step_command(self, cmd: StepCommand) -> None:
+        """Handle a StepCommand and push an encoded StepResult.
+
+        The whole body is guarded: an exception during request registration or
+        device-resource release (steps 1-2) would otherwise propagate out of the
+        busy loop and crash the worker. Any failure is reported back to the
+        engine as an error result so the loop keeps serving.
+        """
+        self.output_queue.put(encode_result(self._run_step_command(cmd, None)))
+
+    def _run_step_command(
+        self,
+        cmd: StepCommand,
+        prepared: _PreparedDecodeWork | None,
+    ) -> StepResult:
+        """Apply lifecycle deltas and execute one FIFO command."""
+        try:
+            self._apply_command_lifecycle(cmd)
+            return self._execute_step(cmd, prepared_decode=prepared)
+        except Exception as e:
+            logger.error(f"Worker step failed: {e}", exc_info=True)
+            return StepResult(new_tokens={}, error=str(e), step_id=cmd.step_id,
+                requires_restart=bool(getattr(getattr(self, "executor", None), "requires_restart", False)))
+
+    def _apply_command_lifecycle(
+        self,
+        cmd: StepCommand,
+        expected_cache_entries: dict[str, object] | None = None,
+    ) -> None:
+        """Apply request release and registration on the FIFO device lane."""
+        if not hasattr(self, "_constraint_states"):
+            self._constraint_states = {}
+        if not hasattr(self, "_accepted_output_lengths"):
+            self._accepted_output_lengths = {}
+        self._release_finished_request_state(
+            cmd.finished_request_ids,
+            expected_cache_entries=expected_cache_entries,
+        )
+        for new_request in cmd.new_requests:
+            previous_state = self._constraint_states.pop(new_request.request_id, None)
+            if previous_state is not None:
+                previous_state.close()
+            self._accepted_output_lengths[new_request.request_id] = new_request.initial_output_tokens
+            self._request_token_history[new_request.request_id] = (
+                list(new_request.prompt_token_ids)
+                + list(new_request.initial_output_token_ids)
+            )
+            if new_request.constraint_spec is not None:
+                spec = ConstraintSpec.from_wire(new_request.constraint_spec)
+                if spec.provider_id != "xgrammar":
+                    raise ValueError(f"unsupported constraint provider {spec.provider_id!r}")
+                if self._xgrammar_provider is None:
+                    self._xgrammar_provider = XGrammarProvider(
+                        self.model_record.tokenizer, self.model_record.config.vocab_size
+                    )
+                with profile_span("WorkerProcess.constraint_compile", cat="constraints"):
+                    state = self._xgrammar_provider.compile(spec)
+                try:
+                    if new_request.initial_output_token_ids:
+                        state.accept(new_request.initial_output_token_ids)
+                except BaseException:
+                    state.close()
+                    raise
+                self._constraint_states[new_request.request_id] = state
+            self._req_cache[new_request.request_id] = new_request
+
+    def _release_finished_request_state(
+        self,
+        request_ids: list[str],
+        *,
+        expected_cache_entries: dict[str, object] | None = None,
+    ) -> None:
+        """Release executor and worker mirrors after older device work is safe."""
+        if not request_ids:
+            return
+        release_finished = getattr(self.executor, "release_finished_requests", None)
+        if callable(release_finished):
+            release_finished(request_ids)
+        for req_id in request_ids:
+            if expected_cache_entries is not None:
+                expected = expected_cache_entries.get(req_id, _MISSING_REQUEST)
+                current = self._req_cache.get(req_id, _MISSING_REQUEST)
+                if current is not expected:
+                    continue
+            self._req_cache.pop(req_id, None)
+            self._request_token_history.pop(req_id, None)
+            self._last_tokens.pop(req_id, None)
+            constraint_state = getattr(self, "_constraint_states", {}).pop(req_id, None)
+            if constraint_state is not None:
+                constraint_state.close()
+            getattr(self, "_accepted_output_lengths", {}).pop(req_id, None)
+            release_sampler = getattr(
+                getattr(self, "sampler", None),
+                "release_requests",
+                None,
+            )
+            if callable(release_sampler):
+                release_sampler([req_id])
+
+    def _execute_step(
+        self,
+        cmd: StepCommand,
+        prepared_decode: _PreparedDecodeWork | None = None,
+    ) -> StepResult:
+        """Execute one step using the lightweight IPC protocol."""
+        runtime_model = self.model_record.runtime_model
+        new_tokens: dict[str, list[int]] = {}
+        num_draft_tokens: dict[str, int] = {}
+
+        with profile_span(
+            "WorkerProcess.execute_step",
+            cat="worker",
+            args={"prefill": len(cmd.prefill_requests), "decode": len(cmd.decode_requests)},
+        ):
+            if cmd.prefill_requests:
+                max_prefill_batch = self.executor.max_prefill_batch_size
+                if max_prefill_batch is None:
+                    if prepared_decode is not None and getattr(self.executor, "supports_async_prefill_reclaim", False):
+                        self._batch_prefill(cmd.prefill_requests, runtime_model, new_tokens,
+                                            prefill_slot=prepared_decode.buffer_slot)
+                    else:
+                        self._batch_prefill(cmd.prefill_requests, runtime_model, new_tokens)
+                else:
+                    if max_prefill_batch <= 0:
+                        raise ValueError("executor max_prefill_batch_size must be positive")
+                    for chunk in self._partitioned_prefill_chunks(
+                        cmd.prefill_requests,
+                        max_prefill_batch,
+                        max_requests_per_partition=getattr(
+                            self.executor, "max_prefill_requests_per_partition", 1
+                        ),
+                        max_tokens_per_partition=getattr(
+                            self.executor, "max_prefill_tokens_per_partition", None
+                        ),
+                    ):
+                        if prepared_decode is not None and getattr(self.executor, "supports_async_prefill_reclaim", False):
+                            self._batch_prefill(chunk, runtime_model, new_tokens,
+                                                prefill_slot=prepared_decode.buffer_slot)
+                        else:
+                            self._batch_prefill(chunk, runtime_model, new_tokens)
+            if cmd.decode_requests:
+                num_draft_tokens = self._batch_decode(
+                    cmd.decode_requests,
+                    runtime_model,
+                    new_tokens,
+                    prepared_decode=prepared_decode,
+                    step_id=cmd.step_id,
+                    prefill_requests=len(cmd.prefill_requests),
+                )
+
+        # Retain the tokens just sampled so a following pipelined decode step can
+        # resolve its PLACEHOLDER_TOKEN input from the worker cache.
+        for req_id, tokens in new_tokens.items():
+            if tokens:
+                self._request_token_history.setdefault(
+                    req_id, list(self._req_cache[req_id].prompt_token_ids)
+                ).extend(int(token) for token in tokens)
+                self._record_last_tokens(req_id, tokens)
+
+        return StepResult(new_tokens=new_tokens, step_id=cmd.step_id, num_draft_tokens=num_draft_tokens)
+
+    def _record_last_tokens(self, request_id: str, tokens: list[int]) -> None:
+        """Remember the latest sampled token for async placeholder resolution."""
+        recent = self._last_tokens.get(request_id, [])
+        recent.extend(int(t) for t in tokens)
+        self._last_tokens[request_id] = recent[-1:]
+
+    @staticmethod
+    def _partitioned_prefill_chunks(
+        scheduled: list,
+        max_batch: int,
+        *,
+        max_requests_per_partition: int = 1,
+        max_tokens_per_partition: int | None = None,
+    ) -> list[list]:
+        """Pack requests within the executor's per-partition request/token budgets."""
+        if max_batch <= 0 or max_requests_per_partition <= 0:
+            raise ValueError("prefill batch and partition request limits must be positive")
+        if max_tokens_per_partition is not None:
+            if max_tokens_per_partition <= 0:
+                raise ValueError("prefill partition token limit must be positive")
+            if any(len(item.chunk_tokens) > max_tokens_per_partition for item in scheduled):
+                raise ValueError("prefill request chunk exceeds the partition token budget")
+        pending = list(scheduled)
+        chunks: list[list] = []
+        while pending:
+            chunk = []
+            deferred = []
+            partition_counts: dict[int, int] = {}
+            partition_tokens: dict[int, int] = {}
+            for item in pending:
+                partition = item.cache_partition
+                can_add = len(chunk) < max_batch and (
+                    partition is None or (
+                        partition_counts.get(partition, 0) < max_requests_per_partition
+                        and (
+                            max_tokens_per_partition is None
+                            or partition_tokens.get(partition, 0) + len(item.chunk_tokens)
+                            <= max_tokens_per_partition
+                        )
+                    )
+                )
+                if can_add:
+                    chunk.append(item)
+                    if partition is not None:
+                        partition_counts[partition] = partition_counts.get(partition, 0) + 1
+                        partition_tokens[partition] = (
+                            partition_tokens.get(partition, 0) + len(item.chunk_tokens)
+                        )
+                else:
+                    deferred.append(item)
+            if not chunk:
+                raise RuntimeError("unable to form a prefill dispatch chunk")
+            chunks.append(chunk)
+            pending = deferred
+        return chunks
+
+    def _make_prefill_batch(self, scheduled: list[PrefillRequest], runtime_model) -> PrefillBatch:
+        device = runtime_model.runtime.device
+        terminal = [
+            pr for pr in scheduled
+            if pr.num_computed_tokens + len(pr.chunk_tokens)
+            >= len(self._req_cache[pr.request_id].prompt_token_ids)
+        ]
+        embedding_lookup = None
+        if not self.executor.supports_device_embedding:
+            embedding_lookup = lambda token_ids: self.executor.lookup_embeddings(runtime_model, token_ids)
+        batch = pack_prefill_batch(
+            request_ids=[pr.request_id for pr in scheduled],
+            token_chunks=[pr.chunk_tokens for pr in scheduled],
+            seq_lens=[pr.num_computed_tokens + len(pr.chunk_tokens) for pr in scheduled],
+            prompt_lens=[len(self._req_cache[pr.request_id].prompt_token_ids) for pr in scheduled],
+            request_token_ids={
+                pr.request_id: list(self._req_cache[pr.request_id].prompt_token_ids)
+                for pr in scheduled
+            },
+            chunk_starts=[pr.num_computed_tokens for pr in scheduled],
+            device=device, embedding_lookup=embedding_lookup,
+            allow_device_greedy_sampling=self._allow_device_sampled_ids(terminal, phase="prefill"),
+            allow_device_topk_sampling=self._allow_device_topk_sampling(terminal, phase="prefill"),
+            block_ids=[pr.block_ids for pr in scheduled],
+            block_ids_by_group=[pr.block_ids_by_group for pr in scheduled],
+            cache_partitions=[pr.cache_partition for pr in scheduled],
+        )
+        batch.constraint_states = {
+            pr.request_id: state
+            for pr in terminal
+            if (state := getattr(self, "_constraint_states", {}).get(pr.request_id)) is not None
+        }
+        batch.stop_token_masks = {
+            pr.request_id: mask
+            for pr in terminal
+            if (mask := self._stop_token_mask(pr.request_id)) is not None
+        }
+        return batch
+
+    @staticmethod
+    def _require_v41_dspark_stages(runtime_model, batch, *, phase: str) -> None:
+        """Reject V4.1 speculative work before it falls back to target-only dispatch."""
+        extra = getattr(runtime_model, "extra", {})
+        runtime = getattr(runtime_model, "runtime", None)
+        if (isinstance(extra, dict) and extra.get("family") == "deepseek_v41"
+                and getattr(runtime, "num_speculative_tokens", 0) == 5
+                and batch.dspark_stages is None):
+            raise RuntimeError(
+                f"V4.1 DSpark {phase} requires lowered dspark_stages; "
+                "ordinary target-only dispatch is not a valid fallback"
+            )
+
+    def _batch_prefill(
+        self,
+        scheduled: list[PrefillRequest],
+        runtime_model,
+        new_tokens: dict[str, list[int]],
+        prefill_slot: int | None = None,
+    ) -> None:
+        with profile_span(
+            "WorkerProcess.batch_prefill",
+            cat="worker",
+            args={"batch_size": len(scheduled), "request_ids": [pr.request_id for pr in scheduled]},
+        ):
+            batch = self._make_prefill_batch(scheduled, runtime_model)
+            allow_device_greedy_sampling = batch.allow_device_greedy_sampling
+            allow_device_topk_sampling = batch.allow_device_topk_sampling
+            if prefill_slot is not None and getattr(self.executor, "supports_async_prefill_reclaim", False):
+                prefill_result = self.executor.run_prefill_in_slot(
+                    runtime_model, batch, buffer_slot=prefill_slot,
+                )
+            else:
+                prefill_result = self.executor.run_prefill(runtime_model, batch)
+
+            # Sample only for requests whose prefill chunk completes the prompt.
+            completed_request_ids: list[str] = []
+            completed_token_ids: list[int] = []
+            completed_sampling_params: list[SamplingParams] = []
+            for i, pr in enumerate(scheduled):
+                cached = self._req_cache[pr.request_id]
+                # num_prompt_tokens is len(prompt_token_ids), which we have in cache.
+                will_be_computed = pr.num_computed_tokens + len(pr.chunk_tokens)
+                if will_be_computed >= len(cached.prompt_token_ids):
+                    logits = (
+                        prefill_result.logits[i]
+                        if prefill_result.logits.dim() > 1
+                        else prefill_result.logits
+                    )
+                    params = self._sampling_params(pr.request_id)
+                    token_id = self._sample_result_row(
+                        prefill_result,
+                        logits,
+                        params,
+                        pr.request_id,
+                        i,
+                        allow_device_greedy_sampling,
+                        allow_device_topk_sampling=allow_device_topk_sampling,
+                    )
+                    new_tokens[pr.request_id] = [token_id]
+                    constraint_state = getattr(self, "_constraint_states", {}).get(pr.request_id)
+                    if constraint_state is not None:
+                        constraint_state.accept((token_id,))
+                    self._accept_output_tokens(pr.request_id, 1)
+                    completed_request_ids.append(pr.request_id)
+                    completed_token_ids.append(token_id)
+                    completed_sampling_params.append(params)
+
+            # MTP prefill needs the first sampled output token to build its
+            # shifted input. Keep that work in the terminal-prefill command so
+            # the first decode only consumes already-initialized device state.
+            if completed_request_ids:
+                self.executor.finalize_prefill(
+                    runtime_model,
+                    completed_request_ids,
+                    completed_token_ids,
+                    completed_sampling_params,
+                )
+                if (isinstance(getattr(runtime_model, "extra", None), dict)
+                        and runtime_model.extra.get("family") == "deepseek_v41"
+                        and getattr(runtime_model.runtime, "num_speculative_tokens", 0) == 5):
+                    lower = getattr(self.executor, "lower_dspark_prefill_batch", None)
+                    if not callable(lower):
+                        self._require_v41_dspark_stages(runtime_model, batch, phase="prefill")
+                    for request_id, token_id in zip(
+                        completed_request_ids, completed_token_ids, strict=True
+                    ):
+                        dispatch = lower(
+                            runtime_model,
+                            batch,
+                            request_ids=(request_id,),
+                            sampled_token_ids=(token_id,),
+                        )
+                        self.executor.run_dspark_prefill_batch(
+                            replace(batch, dspark_stages=dispatch)
+                        )
+
+    def _resolve_decode_token(self, dr: DecodeRequest) -> int:
+        """Return the decode input token, substituting from cache on placeholder.
+
+        Sync scheduling sends the real ``last_token``. Async scheduling may send
+        ``PLACEHOLDER_TOKEN`` when the step was built before the prior token was
+        sampled; the worker then uses the most recent token it sampled.
+        """
+        if dr.last_token != PLACEHOLDER_TOKEN:
+            return dr.last_token
+        recent = self._last_tokens.get(dr.request_id)
+        if not recent:
+            raise RuntimeError(
+                f"No cached token to resolve placeholder decode input for {dr.request_id!r}"
+            )
+        return recent[-1]
+
+    def _prepare_step_command(
+        self,
+        cmd: StepCommand,
+        *,
+        buffer_slot: int | None = None,
+    ) -> _PreparedDecodeWork | None:
+        """Prepare prefill or decode metadata before FIFO dispatch."""
+        if cmd.prefill_requests:
+            if getattr(getattr(self, "executor", None), "supports_async_prefill_reclaim", False):
+                if buffer_slot is None:
+                    buffer_slot = cmd.step_id % _DECODE_PIPELINE_SLOTS
+                scheduled = cmd.prefill_requests
+                max_batch = self.executor.max_prefill_batch_size
+                if max_batch is not None:
+                    chunks = self._partitioned_prefill_chunks(
+                        scheduled, max_batch,
+                        max_requests_per_partition=getattr(self.executor, "max_prefill_requests_per_partition", 1),
+                        max_tokens_per_partition=getattr(self.executor, "max_prefill_tokens_per_partition", None),
+                    )
+                    if len(chunks) != 1:
+                        return _PreparedDecodeWork(prepared=None, buffer_slot=buffer_slot)
+                if (cmd.decode_requests or any(item.request_id in cmd.finished_request_ids for item in scheduled)
+                        or any(item.num_computed_tokens + len(item.chunk_tokens) >=
+                               len(self._req_cache[item.request_id].prompt_token_ids) for item in scheduled)):
+                    return _PreparedDecodeWork(prepared=None, buffer_slot=buffer_slot)
+                model = self.model_record.runtime_model
+                batch = self._make_prefill_batch(scheduled, model)
+                with profile_span("WorkerProcess.prepare_prefill", cat="worker",
+                                  args={"step_id": cmd.step_id, "buffer_slot": buffer_slot}):
+                    plan = self.executor.prepare_prefill(model, batch, buffer_slot=buffer_slot)
+                return _PreparedDecodeWork(prepared=None, buffer_slot=buffer_slot,
+                                           prefill_prepared=plan, prefill_batch=batch,
+                                           prefill_request_ids=tuple(item.request_id for item in scheduled))
+            return None
+        if not cmd.decode_requests:
+            return None
+        if not self.executor.supports_device_decode_embedding:
+            # Placeholder tokens cannot be embedded correctly until the prior
+            # device result is available. Keep this executor on the serial path.
+            return None
+        if self._needs_host_stop_token_mask(cmd.decode_requests, "decode"):
+            return None
+        # Constraints do not prevent acceptance-independent metadata preparation.
+        # The device lane still waits for these requests' prior output reclaim
+        # before touching matchers or drafts and staging the next mask.
+        runtime_model = self.model_record.runtime_model
+        if buffer_slot is None:
+            buffer_slot = cmd.step_id % _DECODE_PIPELINE_SLOTS
+        allow_device_greedy_sampling = self._allow_device_sampled_ids(cmd.decode_requests, phase="decode")
+        allow_device_topk_sampling = self._allow_device_topk_sampling(cmd.decode_requests, phase="decode")
+        # Tokens remain placeholders during early preparation. Executors with a
+        # host-token dependency may patch them on the device lane; fused MTP
+        # consumes persistent state finalized by the terminal-prefill command.
+        batch = self._batch_builder(
+            cmd.decode_requests,
+            runtime_model,
+            resolve_tokens=False,
+            allow_device_greedy_sampling=allow_device_greedy_sampling,
+            allow_device_topk_sampling=allow_device_topk_sampling,
+            bind_policy=False,
+        )
+        with profile_span(
+            "WorkerProcess.prepare_decode",
+            cat="worker",
+            args={"step_id": cmd.step_id, "buffer_slot": buffer_slot},
+        ):
+            prepared = self.executor.prepare_decode(
+                runtime_model,
+                batch,
+                buffer_slot=buffer_slot,
+            )
+        return _PreparedDecodeWork(prepared=prepared, buffer_slot=buffer_slot, batch=batch)
+
+    def _make_decode_batch(
+        self,
+        scheduled: list[DecodeRequest],
+        runtime_model,
+        *,
+        resolve_tokens: bool,
+        allow_device_greedy_sampling: bool,
+        allow_device_topk_sampling: bool,
+        bind_policy: bool = True,
+    ) -> DecodeBatch:
+        """Build a decode batch snapshot, optionally resolving prior output tokens."""
+        device = runtime_model.runtime.device
+        decode_tokens = (
+            [self._resolve_decode_token(dr) for dr in scheduled]
+            if resolve_tokens
+            else [0] * len(scheduled)
+        )
+        decode_token_tensor = torch.tensor(decode_tokens, dtype=torch.long, device=device)
+        if self.executor.supports_device_decode_embedding:
+            decode_embeddings = None
+        else:
+            decode_embeddings = self.executor.lookup_embeddings(runtime_model, decode_token_tensor)
+        return DecodeBatch(
+            request_ids=[dr.request_id for dr in scheduled],
+            token_ids=decode_token_tensor.unsqueeze(1),
+            hidden_states=decode_embeddings,
+            request_token_ids={
+                dr.request_id: list(
+                    self._request_token_history.get(
+                        dr.request_id,
+                        list(self._req_cache[dr.request_id].prompt_token_ids)
+                        + list(self._req_cache[dr.request_id].initial_output_token_ids),
+                    )
+                )
+                for dr in scheduled
+            },
+            seq_lens=torch.tensor(
+                [dr.seq_len for dr in scheduled], dtype=torch.int32, device=device
+            ),
+            allow_device_greedy_sampling=allow_device_greedy_sampling,
+            allow_device_topk_sampling=allow_device_topk_sampling,
+            sampling_params=[
+                SamplingParams(
+                    temperature=self._req_cache[dr.request_id].temperature,
+                    top_p=self._req_cache[dr.request_id].top_p,
+                    top_k=self._req_cache[dr.request_id].top_k,
+                    seed=self._req_cache[dr.request_id].seed,
+                )
+                for dr in scheduled
+            ],
+            block_ids=[dr.block_ids for dr in scheduled],
+            block_ids_by_group=[dr.block_ids_by_group for dr in scheduled],
+            cache_partitions=[dr.cache_partition for dr in scheduled],
+            constraint_states={
+                dr.request_id: state
+                for dr in scheduled
+                if (state := getattr(self, "_constraint_states", {}).get(dr.request_id)) is not None
+            } if bind_policy else {},
+            stop_token_masks={
+                dr.request_id: mask
+                for dr in scheduled
+                if (mask := self._stop_token_mask(dr.request_id)) is not None
+            } if bind_policy else {},
+        )
+
+    def _batch_decode(
+        self,
+        scheduled: list[DecodeRequest],
+        runtime_model,
+        new_tokens: dict[str, list[int]],
+        prepared_decode: _PreparedDecodeWork | None = None,
+        step_id: int = 0,
+        prefill_requests: int = 0,
+    ) -> dict[str, int]:
+        with profile_span(
+            "WorkerProcess.batch_decode",
+            cat="worker",
+            args={"batch_size": len(scheduled), "request_ids": [dr.request_id for dr in scheduled]},
+        ):
+            allow_device_greedy_sampling = self._allow_device_sampled_ids(scheduled, phase="decode")
+            allow_device_topk_sampling = self._allow_device_topk_sampling(scheduled, phase="decode")
+
+            batch = self._batch_builder(
+                scheduled,
+                runtime_model,
+                resolve_tokens=True,
+                allow_device_greedy_sampling=allow_device_greedy_sampling,
+                allow_device_topk_sampling=allow_device_topk_sampling,
+            )
+            if (isinstance(getattr(runtime_model, "extra", None), dict)
+                    and runtime_model.extra.get("family") == "deepseek_v41"
+                    and getattr(runtime_model.runtime, "num_speculative_tokens", 0) == 5):
+                lower = getattr(self.executor, "lower_dspark_decode_batch", None)
+                if not callable(lower):
+                    self._require_v41_dspark_stages(runtime_model, batch, phase="decode")
+                batch.dspark_stages = lower(runtime_model, batch)
+            self._require_v41_dspark_stages(runtime_model, batch, phase="decode")
+            if prepared_decode is None:
+                started_ns = self._decode_metrics.start() if self._decode_metrics else 0
+                if batch.dspark_stages is None:
+                    decode_result = self.executor.run_decode(runtime_model, batch)
+                else:
+                    decode_result = self.executor.run_dspark_decode_batch(batch)
+            else:
+                if prepared_decode.error is not None:
+                    raise RuntimeError(prepared_decode.error)
+                prepared = prepared_decode.prepared
+                if prepared is None:
+                    # Prefill has now completed. Stage the mixed command's
+                    # decode into its reserved slot instead of run_decode's
+                    # default slot, which may belong to a prepared future step.
+                    prepared = self.executor.prepare_decode(
+                        runtime_model,
+                        batch,
+                        buffer_slot=prepared_decode.buffer_slot,
+                    )
+                started_ns = self._decode_metrics.start() if self._decode_metrics else 0
+                if batch.dspark_stages is None:
+                    decode_result = self.executor.run_prepared_decode(
+                        runtime_model,
+                        batch,
+                        prepared,
+                    )
+                else:
+                    raise RuntimeError(
+                        "DSpark decode batches cannot use the generic prepared-decode lane; "
+                        "provide a DSpark-specific prepared/reclaim contract"
+                    )
+            num_draft_tokens = self._consume_decode_result(scheduled, decode_result, new_tokens, batch=batch)
+            if self._decode_metrics:
+                self._decode_metrics.record(
+                    step_id=step_id, started_ns=started_ns,
+                    request_ids=[r.request_id for r in scheduled], new_tokens=new_tokens,
+                    num_draft_tokens=num_draft_tokens,
+                    mode="sync_prepared" if prepared_decode is not None else "sync_unprepared",
+                    prefill_requests=prefill_requests,
+                )
+            return num_draft_tokens
+
+    def _consume_decode_result(
+        self,
+        scheduled: tuple[DecodeRequest, ...] | list[DecodeRequest],
+        decode_result: DecodeResult,
+        new_tokens: dict[str, list[int]],
+        *,
+        batch: DecodeBatch | None = None,
+    ) -> dict[str, int]:
+        """Convert a runner result to tokens on either serial or reclaim lane."""
+        if decode_result.accepted_token_ids is not None:
+            for i, dr in enumerate(scheduled):
+                tokens = list(decode_result.accepted_token_ids[i])
+                constraint_state = getattr(self, "_constraint_states", {}).get(dr.request_id)
+                if constraint_state is not None:
+                    constraint_state.accept(tokens)
+                self._accept_output_tokens(dr.request_id, len(tokens))
+                new_tokens[dr.request_id] = tokens
+            if decode_result.num_draft_tokens is None:
+                return {}
+            return {
+                dr.request_id: count
+                for dr, count in zip(scheduled, decode_result.num_draft_tokens, strict=True)
+            }
+        if batch is None:
+            raise RuntimeError("decode sampling requires the dispatched batch")
+        allow_device_greedy_sampling = batch.allow_device_greedy_sampling
+        allow_device_topk_sampling = batch.allow_device_topk_sampling
+        # Batched greedy fast path: one device sync for the whole batch
+        # instead of two per request (sanitize-check + argmax .item()).
+        if (
+            decode_result.logits is not None
+            and decode_result.logits.dim() > 1
+            and not allow_device_greedy_sampling
+            and not allow_device_topk_sampling
+            and scheduled
+            and self._batch_all_greedy(scheduled)
+        ):
+            token_ids = self._batched_greedy_argmax(decode_result.logits, len(scheduled))
+            for i, dr in enumerate(scheduled):
+                token_id = token_ids[i]
+                new_tokens[dr.request_id] = [token_id]
+                constraint_state = getattr(self, "_constraint_states", {}).get(dr.request_id)
+                if constraint_state is not None:
+                    constraint_state.accept((token_id,))
+                self._accept_output_tokens(dr.request_id, 1)
+            return {}
+        for i, dr in enumerate(scheduled):
+            logits = None
+            if decode_result.logits is not None:
+                logits = (
+                    decode_result.logits[i]
+                    if decode_result.logits.dim() > 1
+                    else decode_result.logits
+                )
+            params = self._sampling_params(dr.request_id)
+            token_id = self._sample_result_row(
+                decode_result,
+                logits,
+                params,
+                dr.request_id,
+                i,
+                allow_device_greedy_sampling,
+                allow_device_topk_sampling=allow_device_topk_sampling,
+            )
+            new_tokens[dr.request_id] = [token_id]
+            constraint_state = getattr(self, "_constraint_states", {}).get(dr.request_id)
+            if constraint_state is not None:
+                constraint_state.accept((token_id,))
+            self._accept_output_tokens(dr.request_id, 1)
+        return {}
+
+    def close(self) -> None:
+        """Release executor-owned runtime and device resources."""
+        for constraint_state in getattr(self, "_constraint_states", {}).values():
+            constraint_state.close()
+        if hasattr(self, "_constraint_states"):
+            self._constraint_states.clear()
+        if hasattr(self, "_accepted_output_lengths"):
+            self._accepted_output_lengths.clear()
+        executor = self.executor
+        self.executor = None
+        if executor is None:
+            return
+
+        close = getattr(executor, "close", None)
+        if callable(close):
+            close()
+
+    def _sample_result_row(
+        self,
+        result,
+        logits: torch.Tensor | None,
+        params: SamplingParams,
+        request_id: str,
+        row_idx: int,
+        allow_device_sampled: bool,
+        allow_device_topk_sampling: bool,
+    ) -> int:
+        """Return a sampled token from executor output, falling back to host sampling."""
+        token = self._sample_result_row_inner(
+            result, logits, params, request_id, row_idx,
+            allow_device_sampled, allow_device_topk_sampling,
+        )
+        self._capture_sampling_row(
+            logits=logits, params=params, request_id=request_id,
+            row_idx=row_idx, token=token,
+            result=getattr(result, "sampling_candidates", None),
+        )
+        return token
+
+    def _sample_result_row_inner(
+        self,
+        result,
+        logits: torch.Tensor | None,
+        params: SamplingParams,
+        request_id: str,
+        row_idx: int,
+        allow_device_sampled: bool,
+        allow_device_topk_sampling: bool,
+    ) -> int:
+        sampled = getattr(result, "sampled_token_ids", None)
+        if allow_device_sampled and sampled is not None:
+            flat = sampled.view(-1)
+            if flat.numel() <= row_idx:
+                raise ValueError(
+                    f"sampled_token_ids has {flat.numel()} rows, expected row {row_idx}"
+                )
+            return int(flat[row_idx].item())
+        candidates = getattr(result, "sampling_candidates", None)
+        if allow_device_topk_sampling and candidates is not None:
+            return self.sampler.sample_from_candidates(
+                candidates,
+                row_idx,
+                params,
+                request_id,
+            )
+        if logits is None or logits.numel() == 0:
+            raise ValueError("host sampling requires logits when device sampling is unavailable")
+        return self.sampler.sample(logits, params, request_id)
+
+    def _capture_sampling_row(
+        self,
+        *,
+        logits,
+        params,
+        request_id,
+        row_idx,
+        token,
+        result=None,
+    ) -> None:
+        """Env-gated per-row sampling capture (DSV41_CAPTURE_DIR)."""
+        capture_dir = os.environ.get("DSV41_CAPTURE_DIR")
+        if not capture_dir:
+            return
+        try:
+            import json as _json
+            import time as _time
+            record: dict = {
+                "ts": _time.time(),
+                "request_id": str(request_id),
+                "row_idx": int(row_idx),
+                "token_id": int(token),
+                "temperature": getattr(params, "temperature", None),
+                "top_p": getattr(params, "top_p", None),
+                "top_k": getattr(params, "top_k", None),
+            }
+            if logits is not None and hasattr(logits, "shape"):
+                record["logits_shape"] = list(logits.shape)
+                record["logits_dtype"] = str(logits.dtype)
+                row = logits.reshape(-1) if logits.dim() == 1 else logits[row_idx]
+                finite = bool(torch.isfinite(row).all().item())
+                record["finite"] = finite
+                if finite:
+                    record["max_abs"] = float(row.abs().max().item())
+                topk = torch.topk(row, 10)
+                record["top10_token_ids"] = [int(v) for v in topk.indices.tolist()]
+                record["top10_logits"] = [float(v) for v in topk.values.tolist()]
+            if result is not None and hasattr(result, "shape"):
+                record["has_sampling_candidates"] = True
+            path = os.path.join(capture_dir, "sampling-rows.jsonl")
+            with open(path, "a") as fh:
+                fh.write(_json.dumps(record, ensure_ascii=False) + "\n")
+        except Exception as exc:  # never break serving for diagnostics
+            try:
+                print(f"[capture] failed: {exc!r}", flush=True)
+            except Exception:
+                pass
+
+    def _accept_output_tokens(self, request_id: str, count: int) -> None:
+        lengths = getattr(self, "_accepted_output_lengths", {})
+        if request_id in lengths:
+            lengths[request_id] += count
+
+    @staticmethod
+    def _min_tokens_mask_active(cached: NewRequestData, accepted_count: int) -> bool:
+        return cached.eos_token_id is not None and accepted_count < cached.min_tokens
+
+    def _stop_token_mask(self, request_id: str) -> StopTokenMask | None:
+        cached = self._req_cache[request_id]
+        if cached.min_tokens <= 0 or cached.eos_token_id is None:
+            return None
+        lengths = getattr(self, "_accepted_output_lengths", {})
+        if request_id not in lengths:
+            raise RuntimeError(f"accepted output length is not registered for {request_id!r}")
+        if not self._min_tokens_mask_active(cached, lengths[request_id]):
+            return None
+        remaining = cached.min_tokens - lengths[request_id]
+        stop_ids = blocked_token_ids((cached.eos_token_id,), remaining)
+        return StopTokenMask(stop_ids, remaining) if stop_ids else None
+
+    def _sampling_params(self, request_id: str) -> SamplingParams:
+        cached = self._req_cache[request_id]
+        mask = self._stop_token_mask(request_id)
+        forbidden = mask.stop_token_ids if mask is not None else ()
+        return SamplingParams(
+            temperature=cached.temperature, top_p=cached.top_p,
+            top_k=cached.top_k, seed=cached.seed,
+            forbidden_token_ids=forbidden,
+        )
+
+    def _needs_host_stop_token_mask(
+        self, scheduled: list, phase: Literal["prefill", "decode"]
+    ) -> bool:
+        capabilities = getattr(self, "_sampling_capabilities", _DEFAULT_SAMPLING_CAPABILITIES)
+        if capabilities.stop_mask_on_device(phase):
+            return False
+        return any(
+            self._stop_token_mask(item.request_id) is not None
+            for item in scheduled
+        )
+
+    def _allow_device_topk_sampling(
+        self, scheduled: list, *, phase: Literal["prefill", "decode"]
+    ) -> bool:
+        """Return whether a scheduled batch can use executor top-k candidates."""
+        if not scheduled:
+            return False
+        max_device_topk = self.executor.device_topk_sampling_k
+        if self._needs_host_stop_token_mask(scheduled, phase):
+            return False
+        cached_requests = [self._req_cache[item.request_id] for item in scheduled]
+        return (
+            max_device_topk > 0
+            and all(request.temperature > 0.0 for request in cached_requests)
+            and all(request.top_k is not None for request in cached_requests)
+            and all(request.top_k > 0 for request in cached_requests)
+            and all(request.top_k <= max_device_topk for request in cached_requests)
+        )
+
+    def _batch_all_greedy(self, scheduled: list) -> bool:
+        """True when every scheduled request samples greedily without forbidden ids."""
+        for dr in scheduled:
+            params = self._sampling_params(dr.request_id)
+            if params.temperature > 0.0 or params.forbidden_token_ids:
+                return False
+        return True
+
+    def _batched_greedy_argmax(self, logits: torch.Tensor, rows: int) -> list[int]:
+        """Argmax the whole batch with a single host-device sync.
+
+        Numerically equivalent to the per-row Sampler._sanitize_logits +
+        _greedy_token path: non-finite logits can never win the argmax, and
+        nan_to_num(min-float) preserves the argmax index of the finite
+        maximum, matching the per-row floor-replacement fallback.
+        """
+        batch = logits[:rows]
+        neg_inf = torch.finfo(batch.dtype).min
+        clean = torch.nan_to_num(batch, nan=neg_inf, posinf=neg_inf, neginf=neg_inf)
+        return torch.argmax(clean, dim=-1).cpu().tolist()
+
+    def _allow_device_sampled_ids(
+        self, scheduled: list, *, phase: Literal["prefill", "decode"]
+    ) -> bool:
+        """Return whether the executor can perform every request's sampling policy."""
+        if not scheduled:
+            return False
+        if not self.executor.supports_device_sampling:
+            return False
+        if self._needs_host_stop_token_mask(scheduled, phase):
+            return False
+        requests = [self._req_cache[item.request_id] for item in scheduled]
+        return all(
+            request.temperature <= 0.0
+            or (
+                getattr(self.executor, "supports_device_stochastic_sampling", False)
+                and request.top_p >= 1.0
+            )
+            for request in requests
+        )
+
+
+def _worker_entry(
+    config: EngineConfig,
+    input_queue: mp.Queue,
+    output_queue: mp.Queue,
+    ready_event,
+    cache_capacity,
+    profile_output_queue: mp.Queue | None = None,
+    services_factory=None,
+):
+    """Entry point for the worker subprocess."""
+    import signal
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+    # Spawned workers do not inherit the parent's logging config; configure a
+    # stderr handler so per-stage progress logs (weight load, preflight) are
+    # visible alongside kernel/perf output.
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s.%(msecs)03d %(levelname)s | %(message)s",
+        datefmt="%H:%M:%S",
+        stream=sys.stderr,
+        force=True,
+    )
+    configure_runtime_logging()
+
+    worker = WorkerProcess(config, input_queue, output_queue, profile_output_queue, services_factory)
+    try:
+        num_pages = worker.init_device_and_model()
+        sizes = worker.executor.cache_group_sizes(config.model_id)
+        groups = config.resolve_runtime_config().kv_cache_groups
+        if sizes and set(sizes) != {group.name for group in groups}:
+            raise ValueError(
+                "executor must report capacity for every cache group: "
+                f"executor={sorted(sizes)!r}, "
+                f"runtime={[group.name for group in groups]!r}"
+            )
+        if sizes and (any(type(size) is not int or size <= 0 for size in sizes.values())
+                      or sizes[groups[0].name] != num_pages):
+            raise ValueError("invalid executor cache group capacities")
+        for index, group in enumerate(groups, 1):
+            cache_capacity[index] = sizes.get(group.name, 0)
+        cache_capacity[0] = num_pages
+        # Model weights, compiled kernels and KV-cache objects are now resident.
+        # Freeze them so the GC won't rescan them during decode (avoids
+        # multi-ms gen2 pauses landing mid-step). Must happen in this process:
+        # gc.freeze() does not cross the spawn boundary.
+        freeze_gc_heap()
+        ready_event.set()
+        worker.busy_loop()
+    except Exception as e:
+        logger.error(f"Worker process failed: {e}", exc_info=True)
+        ready_event.set()
+    finally:
+        try:
+            worker.close()
+        except Exception:
+            logger.exception("Worker process cleanup failed")
+        get_profiler(initially_active=False).stop()
+
+
+def spawn_worker(config: EngineConfig, *, services_factory=None):
+    """Spawn a worker process and return its process, queues, and ready state.
+
+    ``cache_capacity`` reports primary and optional per-group physical counts
+    through one shared array after model initialization. The main process
+    initializes allocator metadata from these exact sizes. Profile replies use a
+    dedicated output queue so they cannot be mistaken for inference results.
+    """
+    ctx = mp.get_context("spawn")
+    input_queue = ctx.Queue()
+    output_queue = ctx.Queue()
+    profile_output_queue = ctx.Queue()
+    ready_event = ctx.Event()
+    cache_capacity = ctx.Array("q", 1 + len(config.resolve_runtime_config().kv_cache_groups))
+
+    process = ctx.Process(
+        target=_worker_entry,
+        args=(
+            config,
+            input_queue,
+            output_queue,
+            ready_event,
+            cache_capacity,
+            profile_output_queue,
+            services_factory,
+        ),
+        daemon=False,
+    )
+    process.start()
+    return (
+        process,
+        input_queue,
+        output_queue,
+        profile_output_queue,
+        ready_event,
+        cache_capacity,
+    )
