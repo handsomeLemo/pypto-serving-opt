@@ -68,7 +68,7 @@ class SwimlaneWorker(DistributedWorker):
 class HbmSampler:
     """Sample board HBM occupancy and retain the largest observation per phase."""
 
-    def init(self, devices):
+    def __init__(self, devices):
         self.devices = devices
         self.phase = "prepare"
         self.samples = []
@@ -238,12 +238,12 @@ def open_resident_graphs(
                 execution_mode=config.execution_mode, distributed_config=config.distributed_config)
                 for path in program_dirs]
     control_defaults = {"execute_layers": 1, "sample_dp_mask": (1 << C.DP_SIZE) - 1}
-    parameters = [{p.name.removesuffix("__ssa_v0"): p for p in program.get_metadata()[0]} for program in programs]
+    parameters = [{p.name.removesuffix("__ssa_v0"): p for p in program._get_metadata()[0]} for program in programs]
     names = [list(params) for params in parameters]  # Dispatch in the compiled ABI order.
     tensor_params = [{name: p for name, p in params.items() if name not in control_defaults} for params in parameters]
     cache_names = set(DECODE_CACHE_NAMES.values())
     constants = set(weights.tensor_layouts) | cache_names | {"freqs_cos", "freqs_sin"}
-    counts = {name: torch.zeros(16, dtype=torch.int32).share_memory()
+    counts = {name: torch.zeros(16, dtype=torch.int32).share_memory_()
               for name in ("moe_num_tokens", "attention_num_tokens")}
     outputs = {"x_hc_out": ((args.capacity, M.hc_mult, M.hidden_size), torch.float32),
                "attn_hc_out": ((args.capacity, M.hc_mult, M.hidden_size), torch.float32),
