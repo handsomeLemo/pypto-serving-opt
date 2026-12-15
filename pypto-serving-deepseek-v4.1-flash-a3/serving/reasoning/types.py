@@ -25,7 +25,7 @@ class OutputParserSpec:
     tool_names: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if self.parser_id not in ("deepseek_v4", "deepseek_v41", "qwen3"):
+        if self.parser_id not in ("deepseek_v4", "deepseek_v41"):
             raise ValueError(f"unsupported output parser {self.parser_id!r}")
         if self.initial_state not in ("content", "reasoning"):
             raise ValueError("output parser initial_state must be content or reasoning")

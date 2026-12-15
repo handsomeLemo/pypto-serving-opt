@@ -208,19 +208,11 @@ def load_tokenizer(model_dir: str | Path, *, trust_remote_code: bool = False) ->
     model_config = read_model_config(model_path)
     family = detect_model_family(model_config)
     if family == "deepseek_v41_a3":
-        from serving._a3.encoding import A3Tokenizer
-
-        adapter_cls = A3Tokenizer
-    elif family == "deepseek_v41":
-        from .deepseek_v41.encoding import DeepSeekV41TokenizerAdapter
+        from serving._support.deepseek_v41_encoding import DeepSeekV41TokenizerAdapter
 
         adapter_cls = DeepSeekV41TokenizerAdapter
     elif family == "deepseek_v4":
         adapter_cls = DeepSeekV4TokenizerAdapter
-    elif model_config.get("model_type") == "qwen3":
-        from .qwen.encoding import Qwen3TokenizerAdapter
-
-        adapter_cls = Qwen3TokenizerAdapter
     else:
         adapter_cls = TransformersTokenizerAdapter
     if (model_path / "tokenizer.json").exists():

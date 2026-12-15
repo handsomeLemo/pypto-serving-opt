@@ -25,7 +25,7 @@ from .types import (
 
 def supports_tool_calls(parser_id: str | None) -> bool:
     """Report model parser capabilities before starting a request."""
-    return parser_id in ("deepseek_v4", "qwen3")
+    return parser_id in ("deepseek_v4",)
 
 
 class DeepSeekV4ReasoningParser(TokenReasoningParser):
@@ -72,10 +72,6 @@ def create_output_parser(spec: OutputParserSpec | None, tokenizer) -> OutputPars
 
             return DeepSeekV4ToolParser(tokenizer, spec)
         return DeepSeekV4ReasoningParser(tokenizer, spec)
-    if spec.parser_id == "qwen3":
-        from serving._support.qwen_tool_parser import Qwen3ToolParser
-
-        return Qwen3ToolParser(tokenizer, spec)
     raise ValueError(f"unsupported output parser {spec.parser_id!r}")
 
 
