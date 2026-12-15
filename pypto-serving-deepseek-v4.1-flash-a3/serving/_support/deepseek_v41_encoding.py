@@ -234,3 +234,7 @@ class DeepSeekV41TokenizerAdapter(TransformersTokenizerAdapter):
             drop_thinking=kwargs.get("drop_thinking", True),
         )
         return self.encode(prompt) if kwargs.get("tokenize", False) else prompt
+
+
+class A3Tokenizer(DeepSeekV41TokenizerAdapter):
+    completion_ignore_eos = False

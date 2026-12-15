@@ -7,7 +7,11 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Sampling capabilities shared by request admission and worker routing."""
+"""Sampling capabilities shared by request admission and worker routing.
+
+Also carries the pure stop-token rule shared by host and device samplers
+(moved here from the now-deleted stop_rules.py).
+"""
 
 from dataclasses import dataclass
 from typing import Literal
@@ -44,3 +48,10 @@ def sampling_capabilities(executor_cls: str, num_speculative_tokens: int) -> Sam
     if executor_cls == "PyptoQwen14BExecutor":
         return SamplingCapabilities()
     raise ValueError(f"sampling capabilities are not declared for {executor_cls!r}")
+
+
+def blocked_token_ids(
+    stop_token_ids: tuple[int, ...], remaining_tokens: int, offset: int = 0
+) -> tuple[int, ...]:
+    """Tokens forbidden at a candidate position after ``offset`` drafts."""
+    return stop_token_ids if offset < remaining_tokens else ()

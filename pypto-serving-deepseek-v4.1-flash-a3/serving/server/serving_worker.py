@@ -31,7 +31,7 @@ from serving._support.config_types import (
 from serving.constraints import ConstraintSpec
 from serving.constraints.provider import ConstraintState, XGrammarProvider
 from serving.sampling.capabilities import SamplingCapabilities
-from serving.sampling.stop_rules import blocked_token_ids
+from serving.sampling.capabilities import blocked_token_ids
 from serving._observability.decode_metrics import DecodeStepRecorder
 from serving.utils.gc_utils import freeze_gc_heap
 from serving.utils.env import configure_runtime_logging

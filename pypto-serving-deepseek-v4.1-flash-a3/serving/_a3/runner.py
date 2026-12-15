@@ -17,7 +17,6 @@ import torch
 
 from serving._support.config_types import DecodeResult, PrefillResult
 
-from .metadata import rank_metadata
 from .state import RequestLedger
 
 logger = logging.getLogger(__name__)
@@ -193,3 +192,10 @@ class A3Runner:
         self.ledger.requests.clear()
         if cleanup_error:
             logger.warning("A3 session teardown reclaimed quarantined request state: %s", cleanup_error)
+
+
+def rank_metadata(source, cache_plan, ledger, chunks):
+    """Validate the wave once; the resident session builds its own payloads."""
+    config = ledger.config
+    ledger.input_contract(tuple(chunks))  # Reject an over-capacity collective.
+    return tuple({} for _ in range(config.ep))
