@@ -31,18 +31,17 @@ def short_first_sort_key(
     defer_count: Mapping[str, int],
     max_defer_steps: int,
     request: _RequestLike,
-) -> tuple[bool, int, float]:
-    """Ordering key: aging-first, then short-prompt-first, then arrival order.
+) -> tuple[int, float, float]:
+    """Ordering key: aging-first, then length, then arrival order.
 
-    A request that has already been deferred for ``>= max_defer_steps`` prefill
-    waves returns ``False`` in the first position, sorting it ahead of the rest
-    so a continuous stream of short prompts cannot starve a long prompt.
+    A request deferred for ``>= max_defer_steps`` prefill waves is "aged" and
+    sorts ahead of the rest, ordered oldest-first (arrival time) so the
+    longest-waiting request is served first regardless of length. Non-aged
+    requests keep short-prompt-first ordering with arrival-time tie-break.
     """
-    return (
-        defer_count.get(request.request_id, 0) < max_defer_steps,
-        request.num_prefill_tokens,
-        request.arrival_time,
-    )
+    if defer_count.get(request.request_id, 0) >= max_defer_steps:
+        return (0, request.arrival_time, 0.0)
+    return (1, float(request.num_prefill_tokens), request.arrival_time)
 
 
 def reorder_waiting_short_first(
@@ -50,11 +49,13 @@ def reorder_waiting_short_first(
     defer_count: Mapping[str, int],
     max_defer_steps: int,
 ) -> list[_T]:
-    """Return ``waiting`` ordered short-first, with aging protection.
+    """Return ``waiting`` ordered for admission, with aging protection.
 
     Short prompts (few ``num_prefill_tokens``) sort before long prompts so a
     long request at the head of the queue cannot delay the short requests
-    behind it by consuming the per-DP prefill window first.
+    behind it by consuming the per-DP prefill window first. Requests deferred
+    for ``>= max_defer_steps`` prefill waves sort ahead of the rest, oldest
+    first, so the longest-waiting request is served before newer arrivals.
     """
     return sorted(
         waiting,

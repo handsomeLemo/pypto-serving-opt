@@ -55,11 +55,24 @@ def test_aging_moves_deferred_long_ahead_of_shorts():
         _Req("s2", 512, 3.0),
     ]
     ordered = reorder_waiting_short_first(
-        waiting, {"old_long": 8}, max_defer_steps=8
+        waiting, {"old_long": 3}, max_defer_steps=3
     )
     assert ordered[0].request_id == "old_long"
 
 
+def test_aged_requests_serve_oldest_first():
+    waiting = [
+        _Req("new_short", 512, 10.0),
+        _Req("other_aged", 1024, 5.0),
+        _Req("old_long", 8192, 1.0),
+    ]
+    defer_count = {"new_short": 3, "other_aged": 3, "old_long": 3}
+    ordered = reorder_waiting_short_first(waiting, defer_count, max_defer_steps=3)
+    assert _ids(ordered) == ["old_long", "other_aged", "new_short"]
+
+
 def test_short_first_sort_key_positions():
-    assert short_first_sort_key({}, 8, _Req("x", 100, 1.0)) == (True, 100, 1.0)
-    assert short_first_sort_key({"x": 8}, 8, _Req("x", 100, 1.0)) == (False, 100, 1.0)
+    # Not aged: short-prompt-first (second element = token count as float).
+    assert short_first_sort_key({}, 3, _Req("x", 100, 1.0)) == (1, 100.0, 1.0)
+    # Aged: oldest-first (second element = arrival time).
+    assert short_first_sort_key({"x": 3}, 3, _Req("x", 100, 1.0)) == (0, 1.0, 0.0)
