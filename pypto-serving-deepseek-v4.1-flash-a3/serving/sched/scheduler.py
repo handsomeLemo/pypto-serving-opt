@@ -127,7 +127,7 @@ class SchedulerConfig:
     # Aging guard for the short-first policy: a request deferred for this many
     # prefill waves jumps the queue so a continuous stream of short prompts
     # cannot starve a long prompt.
-    prefill_sjf_max_defer_steps: int = 8
+    prefill_sjf_max_defer_steps: int = 3
 
     def step_token_budget(self) -> int:
         """Per-step admission token budget.
