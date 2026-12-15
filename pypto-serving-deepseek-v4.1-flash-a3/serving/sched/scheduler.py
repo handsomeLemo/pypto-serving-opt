@@ -20,6 +20,7 @@ from enum import Enum, auto
 from serving._support.config_types import KVCacheGroupSpec
 from serving.constraints import ConstraintSpec
 from serving.memory.kv_cache import KVCacheCapacityError, KvCacheManager
+from serving.sched.prefill_policy import reorder_waiting_short_first
 
 # A3 model-side per-partition dispatch limit (models/deepseek_v4_1_flash_a3/config.py
 # PREFILL_MAX_TOKENS). The A5 4096 contract is superseded: the A3 native graphs
@@ -118,6 +119,15 @@ class SchedulerConfig:
     # dp rank -> per-step prefill token budget. Listed groups override the
     # uniform window/dp split; unlisted groups keep the even share.
     packed_prefill_dp_budgets: dict[int, int] | None = None
+    # Short-first prefill ordering (A3 --a3-prefill-policy=mixed_sjf): reorder
+    # the waiting queue in prefill waves so short prompts complete prefill
+    # before long prompts that would otherwise consume the per-DP window first.
+    # "legacy" (default) keeps FIFO admission order.
+    prefill_policy: str = "legacy"
+    # Aging guard for the short-first policy: a request deferred for this many
+    # prefill waves jumps the queue so a continuous stream of short prompts
+    # cannot starve a long prompt.
+    prefill_sjf_max_defer_steps: int = 8
 
     def step_token_budget(self) -> int:
         """Per-step admission token budget.
@@ -170,6 +180,14 @@ class SchedulerConfig:
                 if not isinstance(budget, int) or isinstance(budget, bool) or budget < 1:
                     raise ValueError(
                         f"packed_prefill_dp_budgets[{dp}] must be a positive integer")
+        if self.prefill_policy not in ("legacy", "mixed_sjf"):
+            raise ValueError("prefill_policy must be 'legacy' or 'mixed_sjf'")
+        if (
+            not isinstance(self.prefill_sjf_max_defer_steps, int)
+            or isinstance(self.prefill_sjf_max_defer_steps, bool)
+            or self.prefill_sjf_max_defer_steps < 1
+        ):
+            raise ValueError("prefill_sjf_max_defer_steps must be a positive integer")
         if self.max_num_waiting_reqs is not None and (
             type(self.max_num_waiting_reqs) is not int or self.max_num_waiting_reqs < 0
         ):
@@ -385,6 +403,9 @@ class Scheduler:
         self.waiting: deque[Request] = deque()
         self.running: list[Request] = []
         self.requests: dict[str, Request] = {}
+        # Per-request consecutive prefill-wave deferrals for the short-first
+        # policy; reset on admission, used as the aging guard.
+        self._sjf_defer_count: dict[str, int] = {}
         # Kernels with a homogeneous P/D contract keep each external dispatch
         # in one phase. Rotate the preferred phase so a long
         # chunked prefill cannot starve already-ready decode work (and vice
@@ -564,6 +585,7 @@ class Scheduler:
         self._free_request_blocks(request)
         self.running = [r for r in self.running if r.request_id != request_id]
         self.waiting = deque(r for r in self.waiting if r.request_id != request_id)
+        self._sjf_defer_count.pop(request_id, None)
         del self.requests[request_id]
 
     def finish_request(self, request_id: str, status: RequestStatus) -> None:
@@ -577,9 +599,18 @@ class Scheduler:
             return
         self._free_request_blocks(request)
         self.running = [r for r in self.running if r.request_id != request_id]
+        self._sjf_defer_count.pop(request_id, None)
 
     def has_work(self) -> bool:
         return len(self.running) > 0 or len(self.waiting) > 0
+
+    def _use_short_first(self, grouped_phase: str | None) -> bool:
+        """Whether a short-first waiting reorder applies to this wave."""
+        return (
+            self.config.prefill_policy == "mixed_sjf"
+            and self.config.packed_prefill_admission
+            and grouped_phase == "prefill"
+        )
 
     def _packed_prefill_budgets(self) -> dict[int, int]:
         """Per-DP prefill token budgets for this step (packed prefill).
@@ -781,6 +812,20 @@ class Scheduler:
             return output
 
         # Phase 2: schedule WAITING requests (new prefill)
+        waiting_before: set[str] | None = None
+        if self._use_short_first(grouped_phase):
+            # Short-first: a long prompt at the head of the queue must not
+            # consume the per-DP window before the short prompts behind it can
+            # complete. Reorder the queue for this wave; requests still waiting
+            # after it accumulate deferrals that force them ahead (aging).
+            waiting_before = {request.request_id for request in self.waiting}
+            self.waiting = deque(
+                reorder_waiting_short_first(
+                    self.waiting,
+                    self._sjf_defer_count,
+                    self.config.prefill_sjf_max_defer_steps,
+                )
+            )
         load_hint = (
             self._build_partition_profile()
             if self.kv_cache_manager.has_groups else None
@@ -975,6 +1020,18 @@ class Scheduler:
 
         remaining_waiting.extend(self.waiting)
         self.waiting = remaining_waiting
+
+        if waiting_before is not None:
+            # Aging: requests still waiting were deferred another prefill wave;
+            # admitted (or rejected) requests reset their counter. This only runs
+            # on prefill waves, so intermediate decode steps do not count as a
+            # missed prefill opportunity.
+            for request in self.waiting:
+                self._sjf_defer_count[request.request_id] = (
+                    self._sjf_defer_count.get(request.request_id, 0) + 1
+                )
+            for request_id in waiting_before - {r.request_id for r in self.waiting}:
+                self._sjf_defer_count.pop(request_id, None)
 
         # [dsv41-step-detail] per-step phase / token / request breakdown
         try:

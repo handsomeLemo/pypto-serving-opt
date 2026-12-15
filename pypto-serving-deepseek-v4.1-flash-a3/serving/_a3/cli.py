@@ -33,6 +33,12 @@ def add_cli_arguments(parser):
              "A cached graph directory compiled with another slab size is rejected; start "
              "without it (or a fresh one) so the graphs recompile. A3_PREFILL_MOE_SLAB_ROWS, "
              "when set in the worker environment, still takes precedence over this flag.")
+    parser.add_argument("--a3-prefill-policy", type=str, choices=("legacy", "mixed_sjf"),
+        default="legacy",
+        help="A3: prefill admission ordering. legacy keeps FIFO admission order; "
+             "mixed_sjf reorders the waiting queue short-first (with aging) so a long "
+             "prompt at the head of the queue cannot delay the short prompts behind it "
+             "in the same prefill wave.")
 
 
 def validate_options(args, devices, source):
@@ -113,6 +119,7 @@ def build_engine_config(args, model_dir, raw, devices):
         max_num_scheduled_tokens=config.step_tokens, long_prefill_token_threshold=config.chunk_tokens,
         executor_kwargs=executor_kwargs,
         enable_prefix_cache=False, async_scheduling=_async_scheduling_from_env(), enable_chunk_prefill=args.enable_chunked_prefill,
+        prefill_policy=getattr(args, "a3_prefill_policy", "legacy"),
         idle_batch_wait_seconds=float(os.environ.get("A3_IDLE_BATCH_WAIT_SECONDS", "0.100")))
 
 

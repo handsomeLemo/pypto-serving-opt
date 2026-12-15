@@ -153,6 +153,10 @@ class EngineConfig:
     async_scheduling: bool | None = None
     # Bounded backlog beyond active slots; None preserves unbounded admission.
     max_num_waiting_reqs: int | None = None
+    # Short-first prefill ordering policy (A3 --a3-prefill-policy). "legacy"
+    # keeps FIFO admission order; "mixed_sjf" reorders the waiting queue
+    # short-first (with aging) in prefill waves.
+    prefill_policy: str = "legacy"
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.worker_shutdown_timeout) or self.worker_shutdown_timeout <= 0:
@@ -354,6 +358,7 @@ class ReplicaEngineCore:
             packed_prefill_backfill=(
                 _packed_prefill_backfill_from_env()
             ),
+            prefill_policy=self.config.prefill_policy,
         )
         if scheduler_config.packed_prefill_admission:
             logger.info(
