@@ -27,7 +27,10 @@
 # The planner is a DP-hint provider, not a first-wave admission authority:
 # requests it cannot place (``deferred``) get no hint and the scheduler falls
 # back to DPLB, so they are excluded from the score rather than penalised as
-# "waiting one more wave" (which the scheduler would not honour).
+# "waiting one more wave" (which the scheduler would not honour). Because the
+# mean is scored over the placed set only, candidate comparison gates on the
+# deferred count first: a policy that defers more requests would score a
+# different (smaller) set and cannot be compared to MIXED by mean alone.
 #
 # Deliberately free of torch/NPU so it can be unit-tested without a device.
 
@@ -280,21 +283,31 @@ def _place(
 
 
 def _wins(outcome: PlanOutcome, mixed: PlanOutcome) -> bool:
-    """Grouping is adopted only when it strictly lowers mean first-token epoch
-    and does not worsen the tail (§5.3E)."""
+    """Grouping is adopted only when it does not defer more requests than
+    MIXED and strictly lowers mean first-token epoch without worsening the
+    tail (§5.3E).
+
+    The mean is scored over the placed set only (deferred is hint-only). A
+    candidate that defers more requests would shrink that scored set and could
+    lower the mean by scoring fewer, easier requests rather than by placing
+    better, so the deferred count is a hard gate before the epoch terms."""
     eps = 1e-9
     return (
-        outcome.mean_first_token < mixed.mean_first_token - eps
+        len(outcome.deferred) <= len(mixed.deferred)
+        and outcome.mean_first_token < mixed.mean_first_token - eps
         and outcome.max_first_token <= mixed.max_first_token
     )
 
 
 def _better(a: PlanOutcome, b: PlanOutcome) -> bool:
+    # Deferred count dominates: a candidate that places fewer requests is
+    # strictly worse, so it cannot game the mean by scoring a smaller set.
     return (
+        len(a.deferred),
         a.mean_first_token,
         a.max_first_token,
         -a.first_wave_tokens,
-    ) < (b.mean_first_token, b.max_first_token, -b.first_wave_tokens)
+    ) < (len(b.deferred), b.mean_first_token, b.max_first_token, -b.first_wave_tokens)
 
 
 def plan(

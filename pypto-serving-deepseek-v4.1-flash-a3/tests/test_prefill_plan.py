@@ -161,6 +161,48 @@ def test_deferred_requests_not_scored():
     assert outcome.mean_first_token == 0.0  # only "a" (completes this wave) scored
 
 
+def test_wins_rejects_candidate_that_defers_more():
+    # A candidate with a lower mean but MORE deferred requests must not win:
+    # it scored a smaller (easier) subset, so its mean is not comparable to the
+    # MIXED baseline that scored the full placed set.
+    mixed = pp.PlanOutcome(
+        per_request=[],
+        mean_first_token=2.0,
+        max_first_token=5,
+        first_wave_tokens=10,
+        deferred=("a",),
+    )
+    cand = pp.PlanOutcome(
+        per_request=[],
+        mean_first_token=1.0,
+        max_first_token=3,
+        first_wave_tokens=10,
+        deferred=("a", "b"),
+    )
+    assert not pp._wins(cand, mixed)
+    assert not pp._better(cand, mixed)
+
+
+def test_better_prefers_fewer_deferred_over_lower_mean():
+    # Deferred count dominates the ranking: fewer deferred wins even when the
+    # other candidate has a smaller mean over its (larger) placed set.
+    more_deferred = pp.PlanOutcome(
+        per_request=[],
+        mean_first_token=1.0,
+        max_first_token=3,
+        first_wave_tokens=10,
+        deferred=("a", "b"),
+    )
+    fewer_deferred = pp.PlanOutcome(
+        per_request=[],
+        mean_first_token=2.0,
+        max_first_token=4,
+        first_wave_tokens=10,
+        deferred=("a",),
+    )
+    assert pp._better(fewer_deferred, more_deferred)
+
+
 def test_running_count_consumes_req_cap():
     # Phase-1 rows already dispatched on a DP occupy its request cap, so the
     # planner fills only the remaining rows. dp0 has 2 running rows against a
