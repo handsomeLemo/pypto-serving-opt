@@ -33,12 +33,13 @@ def add_cli_arguments(parser):
              "A cached graph directory compiled with another slab size is rejected; start "
              "without it (or a fresh one) so the graphs recompile. A3_PREFILL_MOE_SLAB_ROWS, "
              "when set in the worker environment, still takes precedence over this flag.")
-    parser.add_argument("--a3-prefill-policy", type=str, choices=("legacy", "mixed_sjf"),
+    parser.add_argument("--a3-prefill-policy", type=str,
+        choices=("legacy", "mixed_sjf", "grouped"),
         default="legacy",
-        help="A3: prefill admission ordering. legacy keeps FIFO admission order; "
-             "mixed_sjf reorders the waiting queue short-first (with aging) so a long "
-             "prompt at the head of the queue cannot delay the short prompts behind it "
-             "in the same prefill wave.")
+        help="A3: prefill admission policy. legacy keeps FIFO admission order; "
+             "mixed_sjf reorders the waiting queue short-first (with aging); "
+             "grouped additionally runs the batch-level DP placement planner "
+             "(short/long DP soft grouping) on top of the short-first order.")
 
 
 def validate_options(args, devices, source):

@@ -106,6 +106,15 @@ def test_wins_rejects_tpot_degradation():
     assert not pp._wins(out(10.0, 0.5), mixed)  # TPOT better but TTFT not strictly better
 
 
+def test_initial_dp_used_limits_first_wave():
+    specs = [RequestSpec("short", 5, arrival_time=1.0, max_output_tokens=1)]
+    cfg = _conf(dp_size=1, per_dp_window=10, per_request_chunk=10)
+    full = simulate(specs, cfg, MIXED, initial_dp_used=[10])
+    empty = simulate(specs, cfg, MIXED)
+    # A full window on the first wave defers admission to the next prefill wave.
+    assert _first(full, "short") > _first(empty, "short")
+
+
 def test_plan_never_worse_than_mixed():
     specs = [
         RequestSpec("s1", 4, arrival_time=1.0, max_output_tokens=3),

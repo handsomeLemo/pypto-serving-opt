@@ -21,6 +21,7 @@ from serving._support.config_types import KVCacheGroupSpec
 from serving.constraints import ConstraintSpec
 from serving.memory.kv_cache import KVCacheCapacityError, KvCacheManager
 from serving.sched.prefill_policy import reorder_waiting_short_first
+from serving.sched.prefill_plan import PlannerConfig, RequestSpec, plan
 
 # A3 model-side per-partition dispatch limit (models/deepseek_v4_1_flash_a3/config.py
 # PREFILL_MAX_TOKENS). The A5 4096 contract is superseded: the A3 native graphs
@@ -180,8 +181,8 @@ class SchedulerConfig:
                 if not isinstance(budget, int) or isinstance(budget, bool) or budget < 1:
                     raise ValueError(
                         f"packed_prefill_dp_budgets[{dp}] must be a positive integer")
-        if self.prefill_policy not in ("legacy", "mixed_sjf"):
-            raise ValueError("prefill_policy must be 'legacy' or 'mixed_sjf'")
+        if self.prefill_policy not in ("legacy", "mixed_sjf", "grouped"):
+            raise ValueError("prefill_policy must be 'legacy', 'mixed_sjf', or 'grouped'")
         if (
             not isinstance(self.prefill_sjf_max_defer_steps, int)
             or isinstance(self.prefill_sjf_max_defer_steps, bool)
@@ -607,10 +608,43 @@ class Scheduler:
     def _use_short_first(self, grouped_phase: str | None) -> bool:
         """Whether a short-first waiting reorder applies to this wave."""
         return (
-            self.config.prefill_policy == "mixed_sjf"
+            self.config.prefill_policy in ("mixed_sjf", "grouped")
             and self.config.packed_prefill_admission
             and grouped_phase == "prefill"
         )
+
+    def _use_planned_placement(self) -> bool:
+        """Whether the batch-level DP planner (A3 §5.3) steers waiting
+        admission this wave. It always runs on top of the short-first reorder."""
+        return (
+            self.config.prefill_policy == "grouped"
+            and self.config.packed_prefill_admission
+        )
+
+    def _plan_waiting_partitions(
+        self, dp_prefill_used: Mapping[int, int]
+    ) -> dict[str, int]:
+        """Run the read-only planner over the current waiting cohort and return
+        request_id -> preferred DP. Only the DP choice is used; real admission
+        still goes through KV/slot/budget checks with fallback to load_hint."""
+        specs = [
+            RequestSpec(
+                request_id=req.request_id,
+                num_prefill_tokens=req.num_prefill_tokens,
+                arrival_time=req.arrival_time,
+                bound_dp=req.cache_partition,
+                max_output_tokens=max(req.max_new_tokens, 1),
+            )
+            for req in self.waiting
+        ]
+        config = PlannerConfig(
+            dp_size=self.config.dp_size,
+            per_dp_window=self.config.per_dp_prefill_window,
+            per_request_chunk=self.config.per_dp_prefill_window,
+        )
+        initial = [dp_prefill_used.get(dp, 0) for dp in range(self.config.dp_size)]
+        result = plan(specs, config, initial_dp_used=initial)
+        return {r.request_id: r.dp for r in result.outcome.per_request if r.dp is not None}
 
     def _packed_prefill_budgets(self) -> dict[int, int]:
         """Per-DP prefill token budgets for this step (packed prefill).
@@ -826,6 +860,13 @@ class Scheduler:
                     self.config.prefill_sjf_max_defer_steps,
                 )
             )
+        planned_partition: dict[str, int] | None = None
+        if (
+            self._use_planned_placement()
+            and grouped_phase == "prefill"
+            and self.waiting
+        ):
+            planned_partition = self._plan_waiting_partitions(dp_prefill_used)
         load_hint = (
             self._build_partition_profile()
             if self.kv_cache_manager.has_groups else None
@@ -923,9 +964,18 @@ class Scheduler:
                     remaining_waiting.append(request)
                     continue
 
-            allocated = self._try_allocate_request_blocks(
-                request, num_new, load_hint=load_hint
-            )
+            allocated = False
+            if planned_partition and request.cache_partition is None:
+                planned_dp = planned_partition.get(request.request_id)
+                if planned_dp is not None:
+                    request.cache_partition = planned_dp
+                    allocated = self._try_allocate_request_blocks(request, num_new)
+                    if not allocated:
+                        request.cache_partition = None
+            if not allocated:
+                allocated = self._try_allocate_request_blocks(
+                    request, num_new, load_hint=load_hint
+                )
             if not allocated and grouped_prefix_hit:
                 # A grouped hit is rank-local. If its partition cannot hold the
                 # uncached suffix, release the hit and retry cold so an idle

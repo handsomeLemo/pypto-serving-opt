@@ -161,7 +161,12 @@ def _choose_dp(
     return min(candidates, key=lambda d: used[d])
 
 
-def simulate(specs: Sequence[RequestSpec], config: PlannerConfig, policy: Policy) -> SimOutcome:
+def simulate(
+    specs: Sequence[RequestSpec],
+    config: PlannerConfig,
+    policy: Policy,
+    initial_dp_used: Sequence[int] | None = None,
+) -> SimOutcome:
     running: list[_Seq] = []
     waiting: list[_Seq] = [
         _Seq(s, s.num_prefill_tokens, s.bound_dp, False, max(s.max_output_tokens - 1, 0))
@@ -169,6 +174,7 @@ def simulate(specs: Sequence[RequestSpec], config: PlannerConfig, policy: Policy
     ]
     time = 0.0
     pending: str = "prefill"
+    first_prefill = True
 
     while running or waiting:
         has_prefill = any(not r.decoding and r.remaining_prefill > 0 for r in running) or bool(
@@ -186,7 +192,12 @@ def simulate(specs: Sequence[RequestSpec], config: PlannerConfig, policy: Policy
             phase = "decode"
 
         if phase == "prefill":
-            used = [0] * config.dp_size
+            if first_prefill:
+                init = list(initial_dp_used) if initial_dp_used is not None else []
+                used = [init[dp] if dp < len(init) else 0 for dp in range(config.dp_size)]
+                first_prefill = False
+            else:
+                used = [0] * config.dp_size
             completed: list[_Seq] = []
             for r in running:
                 if r.decoding or r.remaining_prefill <= 0 or r.dp is None:
@@ -285,14 +296,18 @@ def _better(a: SimOutcome, b: SimOutcome) -> bool:
     ) < (b.mean_first_token, b.max_first_token, b.mean_tpot, b.max_tpot)
 
 
-def plan(specs: Sequence[RequestSpec], config: PlannerConfig) -> PlanResult:
-    mixed_outcome = simulate(specs, config, MIXED)
+def plan(
+    specs: Sequence[RequestSpec],
+    config: PlannerConfig,
+    initial_dp_used: Sequence[int] | None = None,
+) -> PlanResult:
+    mixed_outcome = simulate(specs, config, MIXED, initial_dp_used=initial_dp_used)
     best_outcome = mixed_outcome
     best_policy = MIXED
     for cand in enumerate_candidates(specs, config):
         if cand.theta is None:
             continue
-        outcome = simulate(specs, config, cand)
+        outcome = simulate(specs, config, cand, initial_dp_used=initial_dp_used)
         if _wins(outcome, mixed_outcome) and _better(outcome, best_outcome):
             best_outcome = outcome
             best_policy = cand
