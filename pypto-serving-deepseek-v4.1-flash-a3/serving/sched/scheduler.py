@@ -643,7 +643,26 @@ class Scheduler:
             per_request_chunk=self.config.per_dp_prefill_window,
         )
         initial = [dp_prefill_used.get(dp, 0) for dp in range(self.config.dp_size)]
-        result = plan(specs, config, initial_dp_used=initial)
+        # Running prefill backlog per DP, AFTER Phase 1 has already consumed
+        # this wave's chunk (dp_prefill_used). This is what will run before a
+        # newly placed waiting request in future prefill waves (running-first).
+        running_remaining = [0] * self.config.dp_size
+        for request in self.running:
+            if not request.is_prefill or request.cache_partition is None:
+                continue
+            p = request.cache_partition
+            if p < 0 or p >= self.config.dp_size:
+                continue
+            running_remaining[p] += max(
+                0, request.num_prefill_tokens - request.num_computed_tokens
+            )
+        for p in range(self.config.dp_size):
+            running_remaining[p] = max(0, running_remaining[p] - initial[p])
+        result = plan(
+            specs, config,
+            initial_dp_used=initial,
+            running_prefill_remaining=running_remaining,
+        )
         return {r.request_id: r.dp for r in result.outcome.per_request if r.dp is not None}
 
     def _packed_prefill_budgets(self) -> dict[int, int]:

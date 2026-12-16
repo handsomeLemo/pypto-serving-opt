@@ -140,22 +140,40 @@ def test_initial_dp_used_limits_first_wave():
     cfg = _conf(dp_size=1, per_dp_window=10, per_request_chunk=10)
     full = pp._place(specs, cfg, MIXED, initial_dp_used=[10])
     empty = pp._place(specs, cfg, MIXED)
-    # Full window -> deferred this wave -> first token at least one wave later.
+    # Full window -> no room this wave -> deferred (no DP hint); empty window
+    # places it and completes this wave.
     assert "short" in full.deferred
+    assert "short" not in _placed(full)
     assert _first(empty, "short") == 0
-    assert full.max_first_token > empty.max_first_token
 
 
-def test_deferred_requests_are_scored():
-    # Deferred requests are not dropped from mean/max (§5.3D: "不能漏掉未准入
-    # 的长请求").
+def test_deferred_requests_not_scored():
+    # Hint-only semantics: a request the planner cannot place gets no DP hint
+    # and is excluded from mean/max — the scheduler falls back to DPLB, which
+    # may still admit it this wave, so scoring it as "one more wave" is wrong.
     specs = [
         RequestSpec("a", 20, arrival_time=1.0),
         RequestSpec("b", 1, arrival_time=2.0),
     ]
     outcome = pp._place(specs, _conf(dp_size=1, per_dp_window=20), MIXED)
-    assert outcome.deferred  # b has no room after a fills the window
-    assert outcome.mean_first_token > 0.0
+    assert outcome.deferred == ("b",)  # b has no room after a fills the window
+    assert _placed(outcome) == {"a": 0}
+    assert outcome.mean_first_token == 0.0  # only "a" (completes this wave) scored
+
+
+def test_running_backlog_deprioritizes_dp():
+    # F must include the running prefill backlog: dp0 has more window this wave
+    # but a huge running backlog that runs first in future waves, so the long
+    # request goes to dp1 (smaller chunk this wave, but no backlog). Without the
+    # backlog term F would prefer dp0.
+    specs = [RequestSpec("long", 200, arrival_time=1.0)]
+    cfg = _conf(dp_size=2, per_dp_window=100, per_request_chunk=100)
+    outcome = pp._place(
+        specs, cfg, MIXED,
+        initial_dp_used=[0, 50],
+        running_prefill_remaining=[500, 0],
+    )
+    assert _placed(outcome)["long"] == 1
 
 
 def test_plan_never_worse_than_mixed():

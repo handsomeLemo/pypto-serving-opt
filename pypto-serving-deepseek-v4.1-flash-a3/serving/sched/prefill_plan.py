@@ -17,6 +17,18 @@
 # the doc's F/M/E keys (F = local first-token estimate, M = long/short group
 # match, E = remaining window, W/C = load ratio).
 #
+# ``F`` is a local completion estimate: it counts the prefill waves until the
+# request's first token, and adds the waves needed to drain the DP's running
+# prefill backlog (``running_prefill_remaining``) that runs first in future
+# waves. Without the backlog term, F would only distinguish "completes this
+# wave" from "later", and would wrongly treat a DP whose window is open this
+# wave but whose running backlog is long as a good target for a long request.
+#
+# The planner is a DP-hint provider, not a first-wave admission authority:
+# requests it cannot place (``deferred``) get no hint and the scheduler falls
+# back to DPLB, so they are excluded from the score rather than penalised as
+# "waiting one more wave" (which the scheduler would not honour).
+#
 # Deliberately free of torch/NPU so it can be unit-tested without a device.
 
 from __future__ import annotations
@@ -76,9 +88,10 @@ class PlanEntry:
 
 @dataclass
 class PlanOutcome:
-    # Placed requests only. Deferred requests are still counted in the score
-    # (mean/max_first_token) but carry no DP assignment; the scheduler falls
-    # back to its own DPLB load hint for them.
+    # Placed requests only. ``deferred`` requests carry no DP assignment and are
+    # excluded from mean/max_first_token: the planner only steers the requests
+    # it can place, and the scheduler falls back to DPLB for the rest (which may
+    # still admit them this wave). ``deferred`` is kept as a diagnostic output.
     per_request: list[PlanEntry]
     mean_first_token: float
     max_first_token: int
@@ -145,14 +158,16 @@ def _choose_dp(
     dp_count: list[int],
     config: PlannerConfig,
     policy: Policy,
+    running_remaining: list[int],
 ) -> int | None:
     """Pick the DP for one unbound request using the doc §5.3C key.
 
     F(i,p) is a local estimate: the number of extra prefill waves until i's
     first token given the chunk it would take on p this wave (0 = completes
-    now). M is the long/short group match, E the remaining window after the
-    chunk, W_after/C the post-chunk load ratio. An already-bound request keeps
-    its DP (checked against the wave's caps only)."""
+    now), plus the waves to drain p's running prefill backlog (which runs first
+    in future waves). M is the long/short group match, E the remaining window
+    after the chunk, W_after/C the post-chunk load ratio. An already-bound
+    request keeps its DP (checked against the wave's caps only)."""
     window = config.per_dp_window
     if spec.bound_dp is not None:
         d = spec.bound_dp
@@ -171,7 +186,12 @@ def _choose_dp(
         chunk = min(spec.num_prefill_tokens, config.per_request_chunk, room)
         if chunk <= 0:
             continue
-        f = _extra_waves(spec.num_prefill_tokens - chunk, config.per_request_chunk)
+        remaining_after = spec.num_prefill_tokens - chunk
+        f = _extra_waves(remaining_after, config.per_request_chunk)
+        if remaining_after > 0:
+            # Not finishing this wave: future prefill waves first drain the DP's
+            # running backlog (running-first), so a backlogged DP delays i.
+            f += _extra_waves(running_remaining[d], config.per_dp_window)
         if policy.theta is None or policy.short_dps is None:
             key: tuple = (f, (dp_used[d] + chunk) / window, d)
         else:
@@ -193,15 +213,22 @@ def _place(
     config: PlannerConfig,
     policy: Policy,
     initial_dp_used: Sequence[int] | None = None,
+    running_prefill_remaining: Sequence[int] | None = None,
 ) -> PlanOutcome:
     """One prefill wave of greedy placement, in the given (already-reordered)
-    order, subject to the wave's capacity caps."""
+    order, subject to the wave's capacity caps.
+
+    ``running_prefill_remaining[d]`` is the prefill backlog still to run on DP
+    d AFTER Phase 1 of this wave; it feeds F so a backlogged DP is not treated
+    as free just because its window is open this wave."""
     window = config.per_dp_window
     dp_size = config.dp_size
     init = list(initial_dp_used) if initial_dp_used is not None else []
     dp_used = [
         max(0, min(init[d], window)) if d < len(init) else 0 for d in range(dp_size)
     ]
+    rem = list(running_prefill_remaining) if running_prefill_remaining is not None else []
+    running_remaining = [max(0, rem[d]) if d < len(rem) else 0 for d in range(dp_size)]
     dp_count = [0] * dp_size
     global_budget = config.global_token_budget or (window * dp_size)
     global_used = 0
@@ -209,7 +236,7 @@ def _place(
     entries: list[PlanEntry] = []
     deferred: list[RequestSpec] = []
     for spec in specs:
-        dp = _choose_dp(spec, dp_used, dp_count, config, policy)
+        dp = _choose_dp(spec, dp_used, dp_count, config, policy, running_remaining)
         if dp is None:
             deferred.append(spec)
             continue
@@ -233,9 +260,10 @@ def _place(
             )
         )
 
+    # Hint-only semantics: deferred requests are not scored. They get no DP
+    # hint, the scheduler falls back to DPLB (which may still admit them this
+    # wave), so penalising them as "one more wave" would not match reality.
     epochs = [e.first_token_epoch for e in entries]
-    # Deferred requests skip this wave entirely, then drain like a fresh chunk.
-    epochs.extend(1 + _extra_waves(s.num_prefill_tokens, config.per_request_chunk) for s in deferred)
     mean = sum(epochs) / len(epochs) if epochs else 0.0
     return PlanOutcome(
         per_request=entries,
@@ -268,14 +296,23 @@ def plan(
     specs: Sequence[RequestSpec],
     config: PlannerConfig,
     initial_dp_used: Sequence[int] | None = None,
+    running_prefill_remaining: Sequence[int] | None = None,
 ) -> PlanResult:
-    mixed_outcome = _place(specs, config, MIXED, initial_dp_used=initial_dp_used)
+    mixed_outcome = _place(
+        specs, config, MIXED,
+        initial_dp_used=initial_dp_used,
+        running_prefill_remaining=running_prefill_remaining,
+    )
     best_outcome = mixed_outcome
     best_policy = MIXED
     for cand in enumerate_candidates(specs, config):
         if cand.theta is None:
             continue
-        outcome = _place(specs, config, cand, initial_dp_used=initial_dp_used)
+        outcome = _place(
+            specs, config, cand,
+            initial_dp_used=initial_dp_used,
+            running_prefill_remaining=running_prefill_remaining,
+        )
         if _wins(outcome, mixed_outcome) and _better(outcome, best_outcome):
             best_outcome = outcome
             best_policy = cand
