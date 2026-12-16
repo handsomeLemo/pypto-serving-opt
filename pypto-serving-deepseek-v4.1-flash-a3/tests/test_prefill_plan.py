@@ -9,7 +9,6 @@ from serving.sched.prefill_plan import (
     RequestSpec,
     enumerate_candidates,
     plan,
-    simulate,
 )
 
 
@@ -18,13 +17,16 @@ def _conf(**kw):
         dp_size=2,
         per_dp_window=20,
         per_request_chunk=20,
+        max_reqs_per_dp=12,
+        global_token_budget=0,
         max_theta_samples=8,
-        prefill_wave_cost=1.0,
-        decode_wave_base_cost=1.0,
-        decode_wave_per_row_cost=1.0,
     )
     cfg.update(kw)
     return PlannerConfig(**cfg)
+
+
+def _placed(outcome):
+    return {r.request_id: r.dp for r in outcome.per_request}
 
 
 def _first(outcome, request_id):
@@ -34,29 +36,88 @@ def _first(outcome, request_id):
     raise KeyError(request_id)
 
 
-def test_sjf_short_gets_first_token_earlier():
+def test_preserves_given_order_no_resort():
+    # A long request ahead of a short one must be admitted first when the
+    # window cannot hold both — the planner trusts the caller's order and does
+    # not re-sort short-first (§5.3A).
     specs = [
-        RequestSpec("long", 50, arrival_time=1.0, max_output_tokens=1),
-        RequestSpec("short", 10, arrival_time=2.0, max_output_tokens=1),
+        RequestSpec("long", 20, arrival_time=1.0),
+        RequestSpec("short", 5, arrival_time=2.0),
     ]
-    outcome = simulate(specs, _conf(dp_size=1, per_dp_window=10, per_request_chunk=10), MIXED)
-    assert _first(outcome, "short") < _first(outcome, "long")
+    outcome = pp._place(specs, _conf(dp_size=1, per_dp_window=20), MIXED)
+    assert "long" in _placed(outcome)
+    assert "short" in outcome.deferred
 
 
-def test_mixed_spreads_by_most_room():
+def test_single_wave_respects_token_window():
+    # A single wave can admit at most window tokens; the second request fits a
+    # partial chunk instead of exceeding the budget.
     specs = [
-        RequestSpec("a", 20, arrival_time=1.0, max_output_tokens=1),
-        RequestSpec("b", 20, arrival_time=2.0, max_output_tokens=1),
+        RequestSpec("a", 15, arrival_time=1.0),
+        RequestSpec("b", 15, arrival_time=2.0),
     ]
-    outcome = simulate(specs, _conf(dp_size=2, per_dp_window=100), MIXED)
-    dps = {r.request_id: r.dp for r in outcome.per_request}
-    assert dps["a"] != dps["b"]
+    outcome = pp._place(specs, _conf(dp_size=1, per_dp_window=20), MIXED)
+    assert outcome.first_wave_tokens == 20
+    entries = {r.request_id: r for r in outcome.per_request}
+    assert entries["a"].completes_this_wave
+    assert not entries["b"].completes_this_wave
+    assert entries["b"].chunk == 5
+
+
+def test_single_wave_respects_req_count_cap():
+    # per-DP request cap stops admission even when the token window has room.
+    specs = [
+        RequestSpec("a", 1, arrival_time=1.0),
+        RequestSpec("b", 1, arrival_time=2.0),
+        RequestSpec("c", 1, arrival_time=3.0),
+    ]
+    outcome = pp._place(
+        specs, _conf(dp_size=1, per_dp_window=100, max_reqs_per_dp=2), MIXED
+    )
+    placed = _placed(outcome)
+    assert len(placed) == 2
+    assert "c" in outcome.deferred
+
+
+def test_mixed_spreads_equal_completion():
+    # Equal F -> the load-ratio tiebreak spreads the two requests across DPs.
+    specs = [
+        RequestSpec("a", 10, arrival_time=1.0),
+        RequestSpec("b", 10, arrival_time=2.0),
+    ]
+    outcome = pp._place(specs, _conf(dp_size=2, per_dp_window=100), MIXED)
+    assert _placed(outcome)["a"] != _placed(outcome)["b"]
+
+
+def test_grouped_prefers_group_match():
+    # A short request with F=0 on both groups lands in the short group (M=0).
+    policy = Policy(theta=10, short_dps=frozenset({0}))
+    specs = [RequestSpec("s", 5, arrival_time=1.0)]
+    outcome = pp._place(specs, _conf(dp_size=2, per_dp_window=100), policy)
+    assert _placed(outcome)["s"] == 0
+
+
+def test_completion_beats_group_match():
+    # F dominates M: a request that only completes this wave on the "wrong"
+    # group still goes there instead of waiting a wave for its preferred group.
+    policy = Policy(theta=100, short_dps=frozenset({1}))
+    specs = [RequestSpec("s", 20, arrival_time=1.0)]
+    outcome = pp._place(
+        specs,
+        _conf(dp_size=2, per_dp_window=100, per_request_chunk=20),
+        policy,
+        initial_dp_used=[0, 90],
+    )
+    # dp1 (preferred) only has 10 free -> chunk 10 -> F=1, M=0.
+    # dp0 (non-preferred) takes the full 20 -> F=0, M=1. F dominates M.
+    assert _placed(outcome)["s"] == 0
+    assert _first(outcome, "s") == 0
 
 
 def test_single_length_plan_is_mixed():
     specs = [
-        RequestSpec("a", 10, arrival_time=1.0, max_output_tokens=1),
-        RequestSpec("b", 10, arrival_time=2.0, max_output_tokens=1),
+        RequestSpec("a", 10, arrival_time=1.0),
+        RequestSpec("b", 10, arrival_time=2.0),
     ]
     result = plan(specs, _conf())
     assert result.policy.theta is None
@@ -74,62 +135,42 @@ def test_enumerate_candidate_count():
     assert len(cands) == 1 + 14 * 3
 
 
-def test_tpot_is_load_sensitive():
-    specs = [
-        RequestSpec("a", 10, arrival_time=1.0, max_output_tokens=4),
-        RequestSpec("b", 10, arrival_time=2.0, max_output_tokens=4),
-    ]
-    flat = simulate(
-        specs,
-        _conf(dp_size=1, per_dp_window=100, decode_wave_per_row_cost=0.0),
-        MIXED,
-    )
-    sensitive = simulate(
-        specs,
-        _conf(dp_size=1, per_dp_window=100, decode_wave_per_row_cost=1.0),
-        MIXED,
-    )
-    assert sensitive.mean_tpot > flat.mean_tpot
-
-
-def test_wins_rejects_tpot_degradation():
-    def out(first, tpot):
-        return pp.SimOutcome(
-            per_request=[], mean_first_token=first, max_first_token=first,
-            mean_decode_span=0.0, max_decode_span=0.0,
-            mean_tpot=tpot, max_tpot=tpot,
-        )
-
-    mixed = out(10.0, 1.0)
-    assert not pp._wins(out(9.0, 2.0), mixed)   # faster TTFT but worse TPOT
-    assert pp._wins(out(9.0, 1.0), mixed)       # faster TTFT, TPOT unchanged
-    assert not pp._wins(out(10.0, 0.5), mixed)  # TPOT better but TTFT not strictly better
-
-
 def test_initial_dp_used_limits_first_wave():
-    specs = [RequestSpec("short", 5, arrival_time=1.0, max_output_tokens=1)]
+    specs = [RequestSpec("short", 5, arrival_time=1.0)]
     cfg = _conf(dp_size=1, per_dp_window=10, per_request_chunk=10)
-    full = simulate(specs, cfg, MIXED, initial_dp_used=[10])
-    empty = simulate(specs, cfg, MIXED)
-    # A full window on the first wave defers admission to the next prefill wave.
-    assert _first(full, "short") > _first(empty, "short")
+    full = pp._place(specs, cfg, MIXED, initial_dp_used=[10])
+    empty = pp._place(specs, cfg, MIXED)
+    # Full window -> deferred this wave -> first token at least one wave later.
+    assert "short" in full.deferred
+    assert _first(empty, "short") == 0
+    assert full.max_first_token > empty.max_first_token
+
+
+def test_deferred_requests_are_scored():
+    # Deferred requests are not dropped from mean/max (§5.3D: "不能漏掉未准入
+    # 的长请求").
+    specs = [
+        RequestSpec("a", 20, arrival_time=1.0),
+        RequestSpec("b", 1, arrival_time=2.0),
+    ]
+    outcome = pp._place(specs, _conf(dp_size=1, per_dp_window=20), MIXED)
+    assert outcome.deferred  # b has no room after a fills the window
+    assert outcome.mean_first_token > 0.0
 
 
 def test_plan_never_worse_than_mixed():
     specs = [
-        RequestSpec("s1", 4, arrival_time=1.0, max_output_tokens=3),
-        RequestSpec("s2", 4, arrival_time=2.0, max_output_tokens=3),
-        RequestSpec("s3", 4, arrival_time=3.0, max_output_tokens=3),
-        RequestSpec("l1", 60, arrival_time=4.0, max_output_tokens=3),
-        RequestSpec("l2", 60, arrival_time=5.0, max_output_tokens=3),
+        RequestSpec("s1", 4, arrival_time=1.0),
+        RequestSpec("s2", 4, arrival_time=2.0),
+        RequestSpec("s3", 4, arrival_time=3.0),
+        RequestSpec("l1", 60, arrival_time=4.0),
+        RequestSpec("l2", 60, arrival_time=5.0),
     ]
     cfg = _conf(dp_size=2, per_dp_window=20)
     result = plan(specs, cfg)
-    mixed = simulate(specs, cfg, MIXED)
+    mixed = pp._place(specs, cfg, MIXED)
     if result.policy.theta is None:
         assert abs(result.outcome.mean_first_token - mixed.mean_first_token) < 1e-9
     else:
         assert result.outcome.mean_first_token < mixed.mean_first_token - 1e-9
-        assert result.outcome.max_first_token <= mixed.max_first_token + 1e-9
-        assert result.outcome.mean_tpot <= mixed.mean_tpot + 1e-9
-        assert result.outcome.max_tpot <= mixed.max_tpot + 1e-9
+        assert result.outcome.max_first_token <= mixed.max_first_token

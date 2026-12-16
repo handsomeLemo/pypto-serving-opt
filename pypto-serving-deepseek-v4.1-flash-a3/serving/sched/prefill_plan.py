@@ -1,15 +1,27 @@
 # Copyright (c) PyPTO Contributors.
 # A3 batch-level DP placement planner (pure CPU, read-only prototype).
 #
-# This module is NOT wired into Scheduler.schedule() yet. It reproduces, on a
-# shadow state, the homogeneous P/D rotation the real scheduler runs
-# (`Scheduler._grouped_cache_phase`), so a candidate placement can be scored
-# before any KV block is allocated. It is deliberately free of torch/NPU so it
-# can be unit-tested without a device.
+# Implements the single-wave greedy placement from design doc §5.3 C/E. The
+# waiting cohort is already reordered by the scheduler via
+# `reorder_waiting_short_first()` (aged-first, then short-first); this planner
+# trusts that order and does NOT re-sort — the admission order the simulator
+# sees is exactly the admission order the scheduler will use.
+#
+# Each candidate policy places the cohort in ONE prefill wave. A prefill wave
+# has hard capacity caps, so the immediate decision is made by this wave:
+#   * per-DP token window (``per_dp_window``, minus Phase-1 ``initial_dp_used``)
+#   * per-request chunk cap (``per_request_chunk``)
+#   * per-DP request-count cap (``max_reqs_per_dp``, 12 per §5.5)
+#   * global token budget (``global_token_budget``)
+# The full multi-wave decode tail is intentionally NOT replayed. DP choice uses
+# the doc's F/M/E keys (F = local first-token estimate, M = long/short group
+# match, E = remaining window, W/C = load ratio).
+#
+# Deliberately free of torch/NPU so it can be unit-tested without a device.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Iterable, Sequence
 
 
@@ -17,9 +29,9 @@ from typing import Iterable, Sequence
 class RequestSpec:
     """A waiting request reduced to the fields the planner needs.
 
-    ``max_output_tokens`` is the only unknown: it bounds the decode tail the
-    shadow simulator must play out. Use ``max_new_tokens`` from the engine and
-    keep the value marked as an assumption in any experiment log.
+    ``max_output_tokens`` is carried for API compatibility but is not read by
+    the single-wave planner (no decode tail is replayed). Keep it marked as an
+    assumption in any experiment log.
     """
 
     request_id: str
@@ -34,17 +46,10 @@ class PlannerConfig:
     dp_size: int = 4
     per_dp_window: int = 8192
     per_request_chunk: int = 8192
+    # Capacity caps of a single prefill wave (see module docstring).
+    max_reqs_per_dp: int = 12
+    global_token_budget: int = 0  # 0 -> dp_size * per_dp_window
     max_theta_samples: int = 8
-
-    # Shadow cost model. A prefill dispatch is treated as a fixed-cost wave;
-    # a decode dispatch costs ``decode_base + per_row * resident_decode_rows``.
-    # The per-row term is what makes TPOT visible: in the homogeneous P/D
-    # contract one decode dispatch advances every resident decoding request, so
-    # its wall time grows with the resident decode batch. With per_row == 0 the
-    # model collapses to "1 epoch per dispatch" and TPOT is constant.
-    prefill_wave_cost: float = 1.0
-    decode_wave_base_cost: float = 1.0
-    decode_wave_per_row_cost: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -59,48 +64,32 @@ class Policy:
 MIXED: Policy = Policy()
 
 
-@dataclass
-class SimPerRequest:
+@dataclass(frozen=True)
+class PlanEntry:
     request_id: str
-    first_token_epoch: float
-    last_token_epoch: float
-    decode_tokens: int
-    dp: int | None
+    dp: int
+    chunk: int
+    # Extra prefill waves until this request's first token (0 = this wave).
+    first_token_epoch: int
+    completes_this_wave: bool
 
 
 @dataclass
-class SimOutcome:
-    per_request: list[SimPerRequest]
+class PlanOutcome:
+    # Placed requests only. Deferred requests are still counted in the score
+    # (mean/max_first_token) but carry no DP assignment; the scheduler falls
+    # back to its own DPLB load hint for them.
+    per_request: list[PlanEntry]
     mean_first_token: float
-    max_first_token: float
-    mean_decode_span: float
-    max_decode_span: float
-    mean_tpot: float
-    max_tpot: float
+    max_first_token: int
+    first_wave_tokens: int
+    deferred: tuple[str, ...]
 
 
 @dataclass
 class PlanResult:
     policy: Policy
-    outcome: SimOutcome
-
-
-@dataclass
-class _Seq:
-    spec: RequestSpec
-    remaining_prefill: int
-    dp: int | None
-    decoding: bool
-    out_left: int
-    first_token_epoch: float | None = None
-    last_token_epoch: float | None = None
-    decode_tokens: int = 0
-
-
-def _sjf_order(specs: Sequence[RequestSpec]) -> list[RequestSpec]:
-    """Cohort order: short-first, arrival-time tie-break. Aging is handled by
-    the scheduler before this planner runs, so it is intentionally not here."""
-    return sorted(specs, key=lambda s: (s.num_prefill_tokens, s.arrival_time))
+    outcome: PlanOutcome
 
 
 def _proper_nonempty_subsets(universe: Iterable[int]) -> list[frozenset[int]]:
@@ -133,167 +122,146 @@ def enumerate_candidates(specs: Sequence[RequestSpec], config: PlannerConfig) ->
     return candidates
 
 
-def _placement_order(spec: RequestSpec, policy: Policy, config: PlannerConfig) -> list[int]:
-    """DP candidates in preference order for one unbound request."""
-    all_dps = list(range(config.dp_size))
+def _group_matches(spec: RequestSpec, dp: int, policy: Policy) -> int:
+    """0 when the request lands in its length-preference group, else 1 (M)."""
     if policy.theta is None or policy.short_dps is None:
-        return all_dps
+        return 0
     is_short = spec.num_prefill_tokens <= policy.theta
-    preferred = sorted(policy.short_dps) if is_short else sorted(
-        set(all_dps) - set(policy.short_dps)
-    )
-    rest = [d for d in all_dps if d not in preferred]
-    return preferred + rest
+    in_short = dp in policy.short_dps
+    return 0 if is_short == in_short else 1
+
+
+def _extra_waves(remaining: int, per_request_chunk: int) -> int:
+    """Additional prefill waves until ``remaining`` tokens drain at
+    ``per_request_chunk`` per wave. 0 when already done."""
+    if remaining <= 0 or per_request_chunk <= 0:
+        return 0
+    return (remaining + per_request_chunk - 1) // per_request_chunk
 
 
 def _choose_dp(
-    seq: _Seq, used: list[int], policy: Policy, config: PlannerConfig
+    spec: RequestSpec,
+    dp_used: list[int],
+    dp_count: list[int],
+    config: PlannerConfig,
+    policy: Policy,
 ) -> int | None:
+    """Pick the DP for one unbound request using the doc §5.3C key.
+
+    F(i,p) is a local estimate: the number of extra prefill waves until i's
+    first token given the chunk it would take on p this wave (0 = completes
+    now). M is the long/short group match, E the remaining window after the
+    chunk, W_after/C the post-chunk load ratio. An already-bound request keeps
+    its DP (checked against the wave's caps only)."""
     window = config.per_dp_window
-    if seq.dp is not None:
-        return seq.dp if used[seq.dp] < window else None
-    # Most room (least used) among the preferred tier; fall back to any group
-    # with room so a full preferred group does not strand a request.
-    order = _placement_order(seq.spec, policy, config)
-    candidates = [d for d in order if used[d] < window]
-    if not candidates:
-        return None
-    return min(candidates, key=lambda d: used[d])
+    if spec.bound_dp is not None:
+        d = spec.bound_dp
+        room_ok = dp_used[d] < window
+        count_ok = config.max_reqs_per_dp <= 0 or dp_count[d] < config.max_reqs_per_dp
+        return d if room_ok and count_ok else None
+
+    best: int | None = None
+    best_key: tuple | None = None
+    for d in range(config.dp_size):
+        room = window - dp_used[d]
+        if room <= 0:
+            continue
+        if config.max_reqs_per_dp > 0 and dp_count[d] >= config.max_reqs_per_dp:
+            continue
+        chunk = min(spec.num_prefill_tokens, config.per_request_chunk, room)
+        if chunk <= 0:
+            continue
+        f = _extra_waves(spec.num_prefill_tokens - chunk, config.per_request_chunk)
+        if policy.theta is None or policy.short_dps is None:
+            key: tuple = (f, (dp_used[d] + chunk) / window, d)
+        else:
+            m = _group_matches(spec, d, policy)
+            if spec.num_prefill_tokens <= policy.theta:
+                # short: compact packing -> smaller remaining window preferred.
+                key = (f, m, room - chunk, d)
+            else:
+                # long: spread the backlog after the same completion time.
+                key = (f, m, (dp_used[d] + chunk) / window, d)
+        if best_key is None or key < best_key:
+            best_key = key
+            best = d
+    return best
 
 
-def simulate(
+def _place(
     specs: Sequence[RequestSpec],
     config: PlannerConfig,
     policy: Policy,
     initial_dp_used: Sequence[int] | None = None,
-) -> SimOutcome:
-    running: list[_Seq] = []
-    waiting: list[_Seq] = [
-        _Seq(s, s.num_prefill_tokens, s.bound_dp, False, max(s.max_output_tokens - 1, 0))
-        for s in _sjf_order(specs)
+) -> PlanOutcome:
+    """One prefill wave of greedy placement, in the given (already-reordered)
+    order, subject to the wave's capacity caps."""
+    window = config.per_dp_window
+    dp_size = config.dp_size
+    init = list(initial_dp_used) if initial_dp_used is not None else []
+    dp_used = [
+        max(0, min(init[d], window)) if d < len(init) else 0 for d in range(dp_size)
     ]
-    time = 0.0
-    pending: str = "prefill"
-    first_prefill = True
+    dp_count = [0] * dp_size
+    global_budget = config.global_token_budget or (window * dp_size)
+    global_used = 0
 
-    while running or waiting:
-        has_prefill = any(not r.decoding and r.remaining_prefill > 0 for r in running) or bool(
-            waiting
-        )
-        has_decode = any(r.decoding and r.out_left > 0 for r in running)
-        if not has_prefill and not has_decode:
-            break
-        if has_prefill and has_decode:
-            phase = pending
-            pending = "decode" if phase == "prefill" else "prefill"
-        elif has_prefill:
-            phase = "prefill"
-        else:
-            phase = "decode"
-
-        if phase == "prefill":
-            if first_prefill:
-                init = list(initial_dp_used) if initial_dp_used is not None else []
-                used = [init[dp] if dp < len(init) else 0 for dp in range(config.dp_size)]
-                first_prefill = False
-            else:
-                used = [0] * config.dp_size
-            completed: list[_Seq] = []
-            for r in running:
-                if r.decoding or r.remaining_prefill <= 0 or r.dp is None:
-                    continue
-                room = config.per_dp_window - used[r.dp]
-                if room <= 0:
-                    continue
-                take = min(r.remaining_prefill, config.per_request_chunk, room)
-                r.remaining_prefill -= take
-                used[r.dp] += take
-                if r.remaining_prefill == 0:
-                    r.decoding = True
-                    completed.append(r)
-            i = 0
-            while i < len(waiting):
-                seq = waiting[i]
-                dp = _choose_dp(seq, used, policy, config)
-                if dp is None:
-                    i += 1
-                    continue
-                room = config.per_dp_window - used[dp]
-                take = min(seq.remaining_prefill, config.per_request_chunk, room)
-                seq.dp = dp
-                seq.remaining_prefill -= take
-                used[dp] += take
-                if seq.remaining_prefill == 0:
-                    seq.decoding = True
-                    completed.append(seq)
-                running.append(seq)
-                waiting.pop(i)
-            time += config.prefill_wave_cost
-            for r in completed:
-                r.first_token_epoch = time
-                if r.out_left == 0:
-                    r.last_token_epoch = time
-        else:
-            rows = [r for r in running if r.decoding and r.out_left > 0]
-            finished: list[_Seq] = []
-            for r in rows:
-                r.out_left -= 1
-                r.decode_tokens += 1
-                if r.out_left == 0:
-                    finished.append(r)
-            time += config.decode_wave_base_cost + config.decode_wave_per_row_cost * len(rows)
-            for r in finished:
-                r.last_token_epoch = time
-
-    per_request: list[SimPerRequest] = []
-    for r in sorted(running + waiting, key=lambda r: r.spec.arrival_time):
-        per_request.append(
-            SimPerRequest(
-                request_id=r.spec.request_id,
-                first_token_epoch=r.first_token_epoch if r.first_token_epoch is not None else time,
-                last_token_epoch=r.last_token_epoch if r.last_token_epoch is not None else time,
-                decode_tokens=r.decode_tokens,
-                dp=r.dp,
+    entries: list[PlanEntry] = []
+    deferred: list[RequestSpec] = []
+    for spec in specs:
+        dp = _choose_dp(spec, dp_used, dp_count, config, policy)
+        if dp is None:
+            deferred.append(spec)
+            continue
+        room = window - dp_used[dp]
+        chunk = min(spec.num_prefill_tokens, config.per_request_chunk, room)
+        chunk = min(chunk, global_budget - global_used)
+        if chunk <= 0:
+            deferred.append(spec)
+            continue
+        dp_used[dp] += chunk
+        dp_count[dp] += 1
+        global_used += chunk
+        remaining = spec.num_prefill_tokens - chunk
+        entries.append(
+            PlanEntry(
+                request_id=spec.request_id,
+                dp=dp,
+                chunk=chunk,
+                first_token_epoch=_extra_waves(remaining, config.per_request_chunk),
+                completes_this_wave=remaining <= 0,
             )
         )
 
-    firsts = [p.first_token_epoch for p in per_request]
-    spans = [p.last_token_epoch - p.first_token_epoch for p in per_request]
-    tputs = [s / max(1, p.decode_tokens) for s, p in zip(spans, per_request)]
-
-    def _mean(xs: list[float]) -> float:
-        return sum(xs) / len(xs) if xs else 0.0
-
-    return SimOutcome(
-        per_request=per_request,
-        mean_first_token=_mean(firsts),
-        max_first_token=max(firsts, default=0.0),
-        mean_decode_span=_mean(spans),
-        max_decode_span=max(spans, default=0.0),
-        mean_tpot=_mean(tputs),
-        max_tpot=max(tputs, default=0.0),
+    epochs = [e.first_token_epoch for e in entries]
+    # Deferred requests skip this wave entirely, then drain like a fresh chunk.
+    epochs.extend(1 + _extra_waves(s.num_prefill_tokens, config.per_request_chunk) for s in deferred)
+    mean = sum(epochs) / len(epochs) if epochs else 0.0
+    return PlanOutcome(
+        per_request=entries,
+        mean_first_token=mean,
+        max_first_token=max(epochs, default=0),
+        first_wave_tokens=sum(e.chunk for e in entries),
+        deferred=tuple(s.request_id for s in deferred),
     )
 
 
-def _wins(outcome: SimOutcome, mixed: SimOutcome) -> bool:
-    """Grouping is adopted only when it strictly lowers TTFT and does not
-    degrade decode/TPOT relative to mixed."""
+def _wins(outcome: PlanOutcome, mixed: PlanOutcome) -> bool:
+    """Grouping is adopted only when it strictly lowers mean first-token epoch
+    and does not worsen the tail (§5.3E)."""
     eps = 1e-9
     return (
         outcome.mean_first_token < mixed.mean_first_token - eps
-        and outcome.max_first_token <= mixed.max_first_token + eps
-        and outcome.mean_tpot <= mixed.mean_tpot + eps
-        and outcome.max_tpot <= mixed.max_tpot + eps
+        and outcome.max_first_token <= mixed.max_first_token
     )
 
 
-def _better(a: SimOutcome, b: SimOutcome) -> bool:
+def _better(a: PlanOutcome, b: PlanOutcome) -> bool:
     return (
         a.mean_first_token,
         a.max_first_token,
-        a.mean_tpot,
-        a.max_tpot,
-    ) < (b.mean_first_token, b.max_first_token, b.mean_tpot, b.max_tpot)
+        -a.first_wave_tokens,
+    ) < (b.mean_first_token, b.max_first_token, -b.first_wave_tokens)
 
 
 def plan(
@@ -301,13 +269,13 @@ def plan(
     config: PlannerConfig,
     initial_dp_used: Sequence[int] | None = None,
 ) -> PlanResult:
-    mixed_outcome = simulate(specs, config, MIXED, initial_dp_used=initial_dp_used)
+    mixed_outcome = _place(specs, config, MIXED, initial_dp_used=initial_dp_used)
     best_outcome = mixed_outcome
     best_policy = MIXED
     for cand in enumerate_candidates(specs, config):
         if cand.theta is None:
             continue
-        outcome = simulate(specs, config, cand, initial_dp_used=initial_dp_used)
+        outcome = _place(specs, config, cand, initial_dp_used=initial_dp_used)
         if _wins(outcome, mixed_outcome) and _better(outcome, best_outcome):
             best_outcome = outcome
             best_policy = cand
