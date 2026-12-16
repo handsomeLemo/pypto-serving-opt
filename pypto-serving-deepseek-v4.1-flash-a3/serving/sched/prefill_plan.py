@@ -214,13 +214,17 @@ def _place(
     policy: Policy,
     initial_dp_used: Sequence[int] | None = None,
     running_prefill_remaining: Sequence[int] | None = None,
+    running_prefill_count: Sequence[int] | None = None,
 ) -> PlanOutcome:
     """One prefill wave of greedy placement, in the given (already-reordered)
     order, subject to the wave's capacity caps.
 
     ``running_prefill_remaining[d]`` is the prefill backlog still to run on DP
     d AFTER Phase 1 of this wave; it feeds F so a backlogged DP is not treated
-    as free just because its window is open this wave."""
+    as free just because its window is open this wave. ``running_prefill_count[d]``
+    is the number of requests Phase 1 already dispatched on DP d this wave; it
+    occupies rows of ``max_reqs_per_dp`` so the planner only fills the remaining
+    rows, matching the per-dispatch request cap the model layer enforces."""
     window = config.per_dp_window
     dp_size = config.dp_size
     init = list(initial_dp_used) if initial_dp_used is not None else []
@@ -229,7 +233,8 @@ def _place(
     ]
     rem = list(running_prefill_remaining) if running_prefill_remaining is not None else []
     running_remaining = [max(0, rem[d]) if d < len(rem) else 0 for d in range(dp_size)]
-    dp_count = [0] * dp_size
+    cnt = list(running_prefill_count) if running_prefill_count is not None else []
+    dp_count = [max(0, cnt[d]) if d < len(cnt) else 0 for d in range(dp_size)]
     global_budget = config.global_token_budget or (window * dp_size)
     global_used = 0
 
@@ -297,11 +302,13 @@ def plan(
     config: PlannerConfig,
     initial_dp_used: Sequence[int] | None = None,
     running_prefill_remaining: Sequence[int] | None = None,
+    running_prefill_count: Sequence[int] | None = None,
 ) -> PlanResult:
     mixed_outcome = _place(
         specs, config, MIXED,
         initial_dp_used=initial_dp_used,
         running_prefill_remaining=running_prefill_remaining,
+        running_prefill_count=running_prefill_count,
     )
     best_outcome = mixed_outcome
     best_policy = MIXED
@@ -312,6 +319,7 @@ def plan(
             specs, config, cand,
             initial_dp_used=initial_dp_used,
             running_prefill_remaining=running_prefill_remaining,
+            running_prefill_count=running_prefill_count,
         )
         if _wins(outcome, mixed_outcome) and _better(outcome, best_outcome):
             best_outcome = outcome

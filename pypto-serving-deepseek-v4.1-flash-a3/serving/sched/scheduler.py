@@ -622,10 +622,14 @@ class Scheduler:
         )
 
     def _plan_waiting_partitions(
-        self, dp_prefill_used: Mapping[int, int]
+        self,
+        dp_prefill_used: Mapping[int, int],
+        dp_prefill_count: Mapping[int, int],
     ) -> dict[str, int]:
         """Run the read-only planner over the current waiting cohort and return
-        request_id -> preferred DP. Only the DP choice is used; real admission
+        request_id -> preferred DP. Only the DP choice is used; the planner's
+        chunk is a scoring estimate (its per-request cap mirrors
+        ``_prefill_chunk_limit``) and is NOT reused for real admission, which
         still goes through KV/slot/budget checks with fallback to load_hint."""
         specs = [
             RequestSpec(
@@ -640,7 +644,12 @@ class Scheduler:
         config = PlannerConfig(
             dp_size=self.config.dp_size,
             per_dp_window=self.config.per_dp_prefill_window,
-            per_request_chunk=self.config.per_dp_prefill_window,
+            # Per-request chunk cap (NOT the per-DP window): a single request
+            # is clamped by _limit_scheduled_tokens to
+            # min(max_prefill_tokens_per_request, long_prefill_token_threshold),
+            # so the planner must use that same cap or it over-estimates how
+            # much one request progresses in a single wave.
+            per_request_chunk=self._prefill_chunk_limit() or self.config.per_dp_prefill_window,
         )
         initial = [dp_prefill_used.get(dp, 0) for dp in range(self.config.dp_size)]
         # Running prefill backlog per DP, AFTER Phase 1 has already consumed
@@ -658,10 +667,15 @@ class Scheduler:
             )
         for p in range(self.config.dp_size):
             running_remaining[p] = max(0, running_remaining[p] - initial[p])
+        # Rows Phase 1 already dispatched on each DP this wave; they consume
+        # part of the per-DP request cap (12), so the planner fills only the
+        # remaining rows instead of the full cap from scratch.
+        running_count = [dp_prefill_count.get(dp, 0) for dp in range(self.config.dp_size)]
         result = plan(
             specs, config,
             initial_dp_used=initial,
             running_prefill_remaining=running_remaining,
+            running_prefill_count=running_count,
         )
         return {r.request_id: r.dp for r in result.outcome.per_request if r.dp is not None}
 
@@ -703,6 +717,9 @@ class Scheduler:
         # packed-prefill window cap keeps each group within
         # --max-num-batched-tokens so dispatches() never trips on overflow.
         dp_prefill_used: dict[int, int] = {}
+        # Rows dispatched per DP in Phase 1 (running prefill), for the planner's
+        # per-DP request cap (12). Kept separate from the token window.
+        dp_prefill_count: dict[int, int] = {}
         # Dynamic per-DP prefill budgets (packed prefill): each group's share
         # tracks its actual prefill backlog, so idle groups hold no budget
         # and busy groups split the window by demand.
@@ -820,6 +837,9 @@ class Scheduler:
                     dp_prefill_used[request.cache_partition] = (
                         dp_prefill_used.get(request.cache_partition, 0) + num_new
                     )
+                    dp_prefill_count[request.cache_partition] = (
+                        dp_prefill_count.get(request.cache_partition, 0) + 1
+                    )
             else:
                 output.num_decode_tokens += scheduled_tokens
             token_budget -= scheduled_tokens
@@ -885,7 +905,7 @@ class Scheduler:
             and grouped_phase == "prefill"
             and self.waiting
         ):
-            planned_partition = self._plan_waiting_partitions(dp_prefill_used)
+            planned_partition = self._plan_waiting_partitions(dp_prefill_used, dp_prefill_count)
         load_hint = (
             self._build_partition_profile()
             if self.kv_cache_manager.has_groups else None

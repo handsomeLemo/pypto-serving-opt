@@ -161,6 +161,25 @@ def test_deferred_requests_not_scored():
     assert outcome.mean_first_token == 0.0  # only "a" (completes this wave) scored
 
 
+def test_running_count_consumes_req_cap():
+    # Phase-1 rows already dispatched on a DP occupy its request cap, so the
+    # planner fills only the remaining rows. dp0 has 2 running rows against a
+    # cap of 2 -> a new request must go to dp1 instead.
+    specs = [RequestSpec("a", 1, arrival_time=1.0)]
+    cfg = _conf(dp_size=2, per_dp_window=100, max_reqs_per_dp=2)
+    outcome = pp._place(specs, cfg, MIXED, running_prefill_count=[2, 0])
+    assert _placed(outcome)["a"] == 1
+
+
+def test_running_count_can_defer_bound_request():
+    # A bound request whose own DP already hit the request cap has no fallback:
+    # it is deferred (no hint) rather than over-filling the cap.
+    specs = [RequestSpec("a", 1, arrival_time=1.0, bound_dp=0)]
+    cfg = _conf(dp_size=2, per_dp_window=100, max_reqs_per_dp=2)
+    outcome = pp._place(specs, cfg, MIXED, running_prefill_count=[2, 0])
+    assert "a" in outcome.deferred
+
+
 def test_running_backlog_deprioritizes_dp():
     # F must include the running prefill backlog: dp0 has more window this wave
     # but a huge running backlog that runs first in future waves, so the long
