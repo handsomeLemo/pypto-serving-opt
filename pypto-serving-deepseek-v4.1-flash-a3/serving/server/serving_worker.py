@@ -15,6 +15,7 @@ import os
 import queue
 import sys
 import threading
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -951,6 +952,7 @@ class WorkerProcess:
         runtime_model = self.model_record.runtime_model
         new_tokens: dict[str, list[int]] = {}
         num_draft_tokens: dict[str, int] = {}
+        started = time.perf_counter()
 
         with profile_span(
             "WorkerProcess.execute_step",
@@ -1002,7 +1004,9 @@ class WorkerProcess:
                 ).extend(int(token) for token in tokens)
                 self._record_last_tokens(req_id, tokens)
 
-        return StepResult(new_tokens=new_tokens, step_id=cmd.step_id, num_draft_tokens=num_draft_tokens)
+        service_ms = (time.perf_counter() - started) * 1000.0
+        return StepResult(new_tokens=new_tokens, step_id=cmd.step_id,
+                          num_draft_tokens=num_draft_tokens, service_ms=service_ms)
 
     def _record_last_tokens(self, request_id: str, tokens: list[int]) -> None:
         """Remember the latest sampled token for async placeholder resolution."""

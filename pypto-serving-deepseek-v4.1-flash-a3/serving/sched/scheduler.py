@@ -22,6 +22,7 @@ from serving.constraints import ConstraintSpec
 from serving.memory.kv_cache import KVCacheCapacityError, KvCacheManager
 from serving.sched.prefill_policy import reorder_waiting_short_first
 from serving.sched.prefill_plan import PlannerConfig, RequestSpec, plan
+from serving.sched.phase_cost import PhaseCostModel, choose
 
 # A3 model-side per-partition dispatch limit (models/deepseek_v4_1_flash_a3/config.py
 # PREFILL_MAX_TOKENS). The A5 4096 contract is superseded: the A3 native graphs
@@ -129,6 +130,26 @@ class SchedulerConfig:
     # prefill waves jumps the queue so a continuous stream of short prompts
     # cannot starve a long prompt.
     prefill_sjf_max_defer_steps: int = 3
+    # P/D phase selection (A3_PHASE_POLICY): "legacy" keeps the round-robin
+    # tie-break; "adaptive" picks prefill/decode by measured step cost with a
+    # prefill anti-starvation urgency term (age vs ttft_target).
+    phase_policy: str = "legacy"
+    phase_cost_ewma_alpha: float = 0.1
+    phase_cost_min_samples: int = 8
+    # Cold start: the first N confirmed steps per phase are discarded, since a
+    # cold NPU/model can be several times slower than steady state.
+    phase_cost_warmup_steps: int = 8
+    # Prefill is learned only from steps packing at least this fraction of the
+    # step budget, so per-token cost reflects a real (full) step, not one whose
+    # fixed overhead dominates.
+    phase_cost_min_prefill_frac: float = 0.5
+    phase_ttft_target_ms: float = 0.0
+    phase_deadband: float = 0.05
+    # KV-cache admission watermark (A3_PHASE_KV_WATERMARK): when cache
+    # utilization reaches this fraction, waiting prefill admission is deferred
+    # so running decode can finish and free blocks instead of forcing preemption.
+    # Only gates NEW prefill admission, never running prefill completion.
+    phase_kv_watermark: float = 0.9
 
     def step_token_budget(self) -> int:
         """Per-step admission token budget.
@@ -412,6 +433,12 @@ class Scheduler:
         # chunked prefill cannot starve already-ready decode work (and vice
         # versa). Decode goes first when both kinds of work initially coexist.
         self._next_grouped_cache_phase = "decode"
+        self.phase_cost = PhaseCostModel(
+            alpha=self.config.phase_cost_ewma_alpha,
+            min_samples=self.config.phase_cost_min_samples,
+            warmup_steps=self.config.phase_cost_warmup_steps,
+            min_prefill_frac=self.config.phase_cost_min_prefill_frac,
+        )
 
     def add_request(self, request: Request) -> None:
         previous = self.requests.get(request.request_id)
@@ -1263,6 +1290,59 @@ class Scheduler:
                 return 0
         return max(0, min(needed, limit, self.config.max_seq_len - request.num_computed_tokens))
 
+    def _phase_workload(self) -> tuple[int, int, int, float]:
+        """Read-only (prefill_n, decode_n, prefill_tokens, oldest_prefill_wait_ms).
+
+        Mirrors the async guards in _grouped_cache_phase so the counts agree
+        with has_prefill/has_decode; allocates/frees no KV and mutates nothing.
+        """
+        now = time.time()
+        prefill_n = decode_n = 0
+        prefill_tokens = 0
+        oldest_arrival = None
+        for request in self.running:
+            if request.status is RequestStatus.PREEMPTED:
+                continue
+            if (request.terminal_prefill_in_flight
+                    or request.prefill_complete
+                    or request.scheduling_held):
+                continue
+            if request.num_new_tokens_needed <= 0:
+                continue
+            if request.is_prefill:
+                prefill_n += 1
+                prefill_tokens += max(
+                    0, request.num_prefill_tokens - request.num_computed_tokens
+                )
+                if oldest_arrival is None or request.arrival_time < oldest_arrival:
+                    oldest_arrival = request.arrival_time
+            else:
+                decode_n += 1
+        for request in self.waiting:
+            prefill_n += 1
+            prefill_tokens += max(
+                0, request.num_prefill_tokens - request.num_computed_tokens
+            )
+            if oldest_arrival is None or request.arrival_time < oldest_arrival:
+                oldest_arrival = request.arrival_time
+        oldest_wait_ms = max(
+            0.0, (now - oldest_arrival) * 1000.0
+        ) if oldest_arrival is not None else 0.0
+        return prefill_n, decode_n, prefill_tokens, oldest_wait_ms
+
+    def _choose_phase(self) -> str:
+        if self.config.phase_policy != "adaptive":
+            return self._next_grouped_cache_phase
+        prefill_n, decode_n, prefill_tokens, oldest_wait = self._phase_workload()
+        return choose(
+            prefill_n, decode_n, prefill_tokens, self.phase_cost,
+            legacy_phase=self._next_grouped_cache_phase,
+            oldest_prefill_wait_ms=oldest_wait,
+            ttft_target_ms=self.config.phase_ttft_target_ms,
+            step_token_budget=self.config.step_token_budget(),
+            deadband=self.config.phase_deadband,
+        )
+
     def _grouped_cache_phase(self) -> str | None:
         """Choose one homogeneous kernel phase and rotate fairly."""
         if not self.config.requires_homogeneous_prefill_decode:
@@ -1278,6 +1358,8 @@ class Scheduler:
         )
         can_admit_waiting_prefill = bool(self.waiting) and (
             len(self.running) < self.config.max_num_running_reqs
+        ) and (
+            self.kv_cache_manager.usage < self.config.phase_kv_watermark
         )
         has_prefill = has_running_prefill or can_admit_waiting_prefill
         has_decode = any(
@@ -1293,7 +1375,7 @@ class Scheduler:
             return None
 
         if has_prefill and has_decode:
-            phase = self._next_grouped_cache_phase
+            phase = self._choose_phase()
         elif has_prefill:
             phase = "prefill"
         else:

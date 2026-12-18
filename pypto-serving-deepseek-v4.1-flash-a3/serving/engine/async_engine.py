@@ -359,6 +359,14 @@ class ReplicaEngineCore:
                 _packed_prefill_backfill_from_env()
             ),
             prefill_policy=self.config.prefill_policy,
+            phase_policy=os.environ.get("A3_PHASE_POLICY", "legacy"),
+            phase_cost_ewma_alpha=float(os.environ.get("A3_PHASE_COST_EWMA_ALPHA", "0.1")),
+            phase_cost_min_samples=int(os.environ.get("A3_PHASE_COST_MIN_SAMPLES", "8")),
+            phase_cost_warmup_steps=int(os.environ.get("A3_PHASE_COST_WARMUP_STEPS", "8")),
+            phase_cost_min_prefill_frac=float(os.environ.get("A3_PHASE_COST_MIN_PREFILL_FRAC", "0.5")),
+            phase_ttft_target_ms=float(os.environ.get("A3_PHASE_TTFT_TARGET_MS", "0")),
+            phase_deadband=float(os.environ.get("A3_PHASE_DEADBAND", "0.05")),
+            phase_kv_watermark=float(os.environ.get("A3_PHASE_KV_WATERMARK", "0.9")),
         )
         if scheduler_config.packed_prefill_admission:
             logger.info(
@@ -1176,6 +1184,13 @@ class ReplicaEngineCore:
             return False
 
         self._acknowledge_worker_frees(finished_ids)
+
+        if step_result.service_ms is not None:
+            phase = "prefill" if scheduler_output.num_prefill_tokens > 0 else "decode"
+            self.scheduler.phase_cost.observe(
+                phase, step_result.service_ms, scheduler_output.num_prefill_tokens,
+                step_token_budget=self.scheduler.config.step_token_budget(),
+            )
 
         # Unwrap list[int] values back to int | list[int] for update_from_output.
         new_tokens: dict[str, int | list[int]] = {

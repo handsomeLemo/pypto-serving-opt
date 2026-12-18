@@ -169,6 +169,9 @@ class StepResult(msgspec.Struct):
     # A failed device session cannot accept another request until restarted.
     # Request-local errors retain the existing recovery behavior.
     requires_restart: bool = False
+    # Worker-side execution time of this step (ms), fed to the P/D phase cost
+    # model. None on error/timeout steps, which the model skips.
+    service_ms: float | None = None
 
 
 class ProfileResult(msgspec.Struct, tag="profile"):
